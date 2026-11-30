@@ -3,7 +3,7 @@ package com.kodari.aimassist;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
@@ -31,9 +31,9 @@ public class AimAssistClient implements ClientModInitializer {
         KeyMapping.Category category = KeyMapping.Category.register(
                 Identifier.fromNamespaceAndPath("aimassist", "main"));
 
-        toggleKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+        toggleKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
                 "key.aimassist.toggle", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_R, category));
-        playersOnlyKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+        playersOnlyKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
                 "key.aimassist.target_players", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_G, category));
 
         ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
@@ -90,6 +90,6 @@ public class AimAssistClient implements ClientModInitializer {
     }
 
     private static void msg(Minecraft mc, String text) {
-        if (mc.player != null) mc.player.displayClientMessage(Component.literal(text), true);
+        mc.gui.setOverlayMessage(Component.literal(text), false);
     }
-                                                          }
+}
