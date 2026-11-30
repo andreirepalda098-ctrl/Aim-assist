@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "aimassist",
+  "version": "${version}",
+  "name": "Aim Assist",
+  "description": "Toggle key that smoothly turns your view toward the nearest mob or player.",
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": { "client": ["com.kodari.aimassist.AimAssistClient"] },
+  "depends": { "fabricloader": ">=0.16.9", "minecraft": ">=26.3-", "fabric-api": "*" }
+}
