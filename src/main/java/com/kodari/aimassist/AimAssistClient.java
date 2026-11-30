@@ -158,7 +158,7 @@ public class AimAssistClient implements ClientModInitializer {
             msg(mc, "Target: " + (playersOnly ? "players only" : "all living"));
         }
         while (menuKey.consumeClick()) {
-            mc.setScreen(new AimScreen());
+            mc.setScreenAndShow(new AimScreen());
         }
 
         if (!enabled || mc.player == null || mc.level == null
