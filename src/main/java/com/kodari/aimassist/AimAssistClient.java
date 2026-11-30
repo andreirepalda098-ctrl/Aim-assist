@@ -27,7 +27,7 @@ public class AimAssistClient implements ClientModInitializer {
 
     // ---------- settings ----------
     enum Part {
-        HEAD("Head"), BODY("Body"), LEGS("Legs"), FEET("Feet"), CLOSEST("Closest part");
+        HEAD("Head"), BODY("Body"), LEGS("Legs"), FEET("Feet"), CLOSEST("All parts (glide)");
         final String label;
         Part(String label) { this.label = label; }
         Part next() { Part[] a = values(); return a[(ordinal() + 1) % a.length]; }
@@ -129,6 +129,10 @@ public class AimAssistClient implements ClientModInitializer {
     // ---------- mod ----------
     private static KeyMapping toggleKey, playersOnlyKey, menuKey;
 
+    // smoothing state: where on the body we are aiming (0 = feet, 1 = top of head)
+    private static LivingEntity lastTarget = null;
+    private static double smoothFrac = 0.65;
+
     @Override
     public void onInitializeClient() {
         load();
@@ -177,14 +181,31 @@ public class AimAssistClient implements ClientModInitializer {
                 .min(Comparator.comparingDouble(self::distanceToSqr))
                 .orElse(null);
 
-        if (target == null) return;
+        if (target == null) {
+            lastTarget = null;
+            return;
+        }
 
-        Vec3 aim = aimPoint(target, self).subtract(eye);
+        float smoothing = speed / 100f;
+
+        // glide the aim point along the body instead of jumping
+        double wantFrac = desiredFraction(target, self);
+        if (target != lastTarget) {
+            lastTarget = target;
+            smoothFrac = 0.65; // start at the body, then glide to the chosen spot
+        }
+        double glide = 0.08 + 0.22 * smoothing;
+        smoothFrac += (wantFrac - smoothFrac) * glide;
+
+        Vec3 point = new Vec3(target.getX(),
+                target.getY() + target.getBbHeight() * smoothFrac,
+                target.getZ());
+
+        Vec3 aim = point.subtract(eye);
         double horiz = Math.sqrt(aim.x * aim.x + aim.z * aim.z);
         float wantYaw = (float) (Math.toDegrees(Math.atan2(aim.z, aim.x)) - 90.0);
         float wantPitch = (float) -Math.toDegrees(Math.atan2(aim.y, horiz));
 
-        float smoothing = speed / 100f;
         float maxStep = 2f + 38f * smoothing;
 
         float dYaw = wrap(wantYaw - self.getYRot()) * smoothing;
@@ -194,29 +215,26 @@ public class AimAssistClient implements ClientModInitializer {
         self.setXRot(Math.max(-90f, Math.min(90f, self.getXRot() + clamp(dPitch, maxStep))));
     }
 
-    private static Vec3 aimPoint(LivingEntity t, Player self) {
-        double h = t.getBbHeight();
-        double x = t.getX(), y = t.getY(), z = t.getZ();
-
-        Vec3 head = t.getEyePosition();
-        Vec3 body = new Vec3(x, y + h * 0.65, z);
-        Vec3 legs = new Vec3(x, y + h * 0.30, z);
-        Vec3 feet = new Vec3(x, y + h * 0.05, z);
+    /** Fraction of the target's height (0 = feet, 1 = top) we want to aim at. */
+    private static double desiredFraction(LivingEntity t, Player self) {
+        double h = Math.max(0.1, t.getBbHeight());
+        double headFrac = Math.min(1.0, t.getEyeHeight() / h);
 
         switch (part) {
-            case HEAD: return head;
-            case BODY: return body;
-            case LEGS: return legs;
-            case FEET: return feet;
+            case HEAD: return headFrac;
+            case BODY: return 0.65;
+            case LEGS: return 0.30;
+            case FEET: return 0.05;
             default: {
+                // pick the spot on the body closest to where you are already looking
                 Vec3 eye = self.getEyePosition();
                 Vec3 look = self.getLookAngle();
-                Vec3[] options = {head, body, legs, feet};
-                Vec3 best = head;
+                double best = 0.65;
                 double bestDot = -2;
-                for (Vec3 p : options) {
+                for (double f = 0.05; f <= headFrac + 0.0001; f += 0.05) {
+                    Vec3 p = new Vec3(t.getX(), t.getY() + h * f, t.getZ());
                     double dot = p.subtract(eye).normalize().dot(look);
-                    if (dot > bestDot) { bestDot = dot; best = p; }
+                    if (dot > bestDot) { bestDot = dot; best = f; }
                 }
                 return best;
             }
