@@ -1,6 +1,5 @@
 package com.kodari.aimassist;
 
-import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
@@ -12,7 +11,6 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
-import org.lwjgl.glfw.GLFW;
 
 import java.util.Comparator;
 
@@ -31,10 +29,11 @@ public class AimAssistClient implements ClientModInitializer {
         KeyMapping.Category category = KeyMapping.Category.register(
                 Identifier.fromNamespaceAndPath("aimassist", "main"));
 
-        toggleKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
-                "key.aimassist.toggle", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_R, category));
-        playersOnlyKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
-                "key.aimassist.target_players", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_G, category));
+        // 82 = R, 71 = G
+        toggleKey = KeyMappingHelper.registerKeyMapping(
+                new KeyMapping("key.aimassist.toggle", 82, category));
+        playersOnlyKey = KeyMappingHelper.registerKeyMapping(
+                new KeyMapping("key.aimassist.target_players", 71, category));
 
         ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
     }
@@ -49,7 +48,8 @@ public class AimAssistClient implements ClientModInitializer {
             msg(mc, "Target: " + (playersOnly ? "players only" : "all living"));
         }
 
-        if (!enabled || mc.player == null || mc.level == null || mc.screen != null) return;
+        if (!enabled || mc.player == null || mc.level == null
+                || !mc.mouseHandler.isMouseGrabbed()) return;
 
         Player self = mc.player;
         Vec3 eye = self.getEyePosition();
@@ -90,6 +90,6 @@ public class AimAssistClient implements ClientModInitializer {
     }
 
     private static void msg(Minecraft mc, String text) {
-        mc.gui.setOverlayMessage(Component.literal(text), false);
+        if (mc.player != null) mc.player.sendSystemMessage(Component.literal(text));
     }
 }
