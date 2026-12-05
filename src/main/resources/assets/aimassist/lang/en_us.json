@@ -1,5 +1,5 @@
 {
-  "key.category.aimassist.main": "Aim Assist",
   "key.aimassist.toggle": "Toggle Aim Assist",
-  "key.aimassist.target_players": "Toggle Target: Players Only"
+  "key.aimassist.open": "Open Aim Assist Menu",
+  "key.category.aimassist.main": "Aim Assist"
 }

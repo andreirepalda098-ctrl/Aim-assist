@@ -1,239 +1,216 @@
 package com.kodari.aimassist;
 
+import com.mojang.blaze3d.platform.InputConstants;
+import java.util.UUID;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
-import net.fabricmc.loader.api.FabricLoader;
+import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
-import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
-import net.minecraft.world.phys.AABB;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.Vec3;
 
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.Comparator;
-import java.util.Properties;
-
+/** Aim Assist: toggle locks the player nearest the crosshair until they die. */
 public class AimAssistClient implements ClientModInitializer {
-    private static final double RANGE = 20.0;
+    static KeyMapping toggleKey, openKey;
 
-    // ---------- settings ----------
-    enum Part {
-        HEAD("Head"), BODY("Body"), LEGS("Legs"), FEET("Feet"), CLOSEST("All parts (glide)");
-        final String label;
-        Part(String label) { this.label = label; }
-        Part next() { Part[] a = values(); return a[(ordinal() + 1) % a.length]; }
-    }
+    private static boolean enabled;
+    private static boolean paused;      // holding a non-weapon while the Weapon Filter is on
+    private static UUID lockId;         // locked player, kept while paused
+    private static int tick;
 
-    static boolean enabled = false;
-    static boolean playersOnly = false;
-    static int speed = 25; // 5..100
-    static Part part = Part.HEAD;
-
-    private static Path cfgFile() {
-        return FabricLoader.getInstance().getConfigDir().resolve("aimassist.properties");
-    }
-
-    static void load() {
-        try {
-            Path f = cfgFile();
-            if (!Files.exists(f)) return;
-            Properties p = new Properties();
-            try (InputStream in = Files.newInputStream(f)) { p.load(in); }
-            speed = Math.max(5, Math.min(100, Integer.parseInt(p.getProperty("speed", "25"))));
-            playersOnly = Boolean.parseBoolean(p.getProperty("playersOnly", "false"));
-            part = Part.valueOf(p.getProperty("part", "HEAD"));
-        } catch (Exception ignored) {
-        }
-    }
-
-    static void save() {
-        try {
-            Properties p = new Properties();
-            p.setProperty("speed", String.valueOf(speed));
-            p.setProperty("playersOnly", String.valueOf(playersOnly));
-            p.setProperty("part", part.name());
-            try (OutputStream out = Files.newOutputStream(cfgFile())) { p.store(out, "Aim Assist"); }
-        } catch (Exception ignored) {
-        }
-    }
-
-    // ---------- menu ----------
-    static class AimScreen extends Screen {
-        private Button enabledBtn, speedLabel, partBtn, playersBtn;
-
-        AimScreen() { super(Component.literal("Aim Assist")); }
-
-        @Override
-        protected void init() {
-            int cx = this.width / 2;
-            int y = this.height / 4;
-
-            Button title = Button.builder(Component.literal("Aim Assist Hub"), b -> {})
-                    .bounds(cx - 100, y, 200, 20).build();
-            title.active = false;
-            addRenderableWidget(title);
-
-            enabledBtn = addRenderableWidget(Button.builder(Component.empty(), b -> {
-                enabled = !enabled; refresh();
-            }).bounds(cx - 100, y + 28, 200, 20).build());
-
-            addRenderableWidget(Button.builder(Component.literal("-"), b -> {
-                speed = Math.max(5, speed - 5); refresh();
-            }).bounds(cx - 100, y + 56, 40, 20).build());
-
-            speedLabel = addRenderableWidget(Button.builder(Component.empty(), b -> {})
-                    .bounds(cx - 58, y + 56, 116, 20).build());
-            speedLabel.active = false;
-
-            addRenderableWidget(Button.builder(Component.literal("+"), b -> {
-                speed = Math.min(100, speed + 5); refresh();
-            }).bounds(cx + 60, y + 56, 40, 20).build());
-
-            partBtn = addRenderableWidget(Button.builder(Component.empty(), b -> {
-                part = part.next(); refresh();
-            }).bounds(cx - 100, y + 84, 200, 20).build());
-
-            playersBtn = addRenderableWidget(Button.builder(Component.empty(), b -> {
-                playersOnly = !playersOnly; refresh();
-            }).bounds(cx - 100, y + 112, 200, 20).build());
-
-            addRenderableWidget(Button.builder(Component.literal("Done"), b -> onClose())
-                    .bounds(cx - 100, y + 146, 200, 20).build());
-
-            refresh();
-        }
-
-        private void refresh() {
-            enabledBtn.setMessage(Component.literal("Aim Assist: " + (enabled ? "ON" : "OFF")));
-            speedLabel.setMessage(Component.literal("Speed: " + speed + "%"));
-            partBtn.setMessage(Component.literal("Target: " + part.label));
-            playersBtn.setMessage(Component.literal("Players only: " + (playersOnly ? "ON" : "OFF")));
-        }
-
-        @Override
-        public void onClose() {
-            save();
-            super.onClose();
-        }
-    }
-
-    // ---------- mod ----------
-    private static KeyMapping toggleKey, playersOnlyKey, menuKey;
-
-    // smoothing state: where on the body we are aiming (0 = feet, 1 = top of head)
-    private static LivingEntity lastTarget = null;
+    private static UUID lastAimId;
     private static double smoothFrac = 0.65;
+    private static float velYaw, velPitch;
 
     @Override
     public void onInitializeClient() {
-        load();
-
-        KeyMapping.Category category = KeyMapping.Category.register(
-                Identifier.fromNamespaceAndPath("aimassist", "main"));
-
-        // 82 = R, 71 = G, 72 = H
-        toggleKey = KeyMappingHelper.registerKeyMapping(
-                new KeyMapping("key.aimassist.toggle", 82, category));
-        playersOnlyKey = KeyMappingHelper.registerKeyMapping(
-                new KeyMapping("key.aimassist.target_players", 71, category));
-        menuKey = KeyMappingHelper.registerKeyMapping(
-                new KeyMapping("key.aimassist.menu", 72, category));
-
-        ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
+        AimConfig.load();
+        KeyMapping.Category cat = KeyMapping.Category.register(Identifier.fromNamespaceAndPath("aimassist", "main"));
+        toggleKey = KeyBindingHelper.registerKeyBinding(
+                new KeyMapping("key.aimassist.toggle", InputConstants.KEY_G, cat));
+        openKey = KeyBindingHelper.registerKeyBinding(
+                new KeyMapping("key.aimassist.open", InputConstants.KEY_RSHIFT, cat));
+        ClientTickEvents.END_CLIENT_TICK.register(AimAssistClient::onTick);
     }
 
-    private void onTick(Minecraft mc) {
-        while (toggleKey.consumeClick()) {
-            enabled = !enabled;
-            msg(mc, "Aim Assist: " + (enabled ? "ON" : "OFF"));
-        }
-        while (playersOnlyKey.consumeClick()) {
-            playersOnly = !playersOnly;
-            save();
-            msg(mc, "Target: " + (playersOnly ? "players only" : "all living"));
-        }
-        while (menuKey.consumeClick()) {
-            mc.setScreenAndShow(new AimScreen());
-        }
+    static boolean isEnabled() { return enabled; }
 
-        if (!enabled || mc.player == null || mc.level == null
-                || !mc.mouseHandler.isMouseGrabbed()) return;
+    static void setEnabled(Minecraft mc, boolean on) {
+        if (mc.player == null || mc.level == null || on == enabled) return;
+        if (on) {
+            enabled = true;
+            paused = false;
+            resetSmooth();
+            AbstractClientPlayer t = acquire(mc, mc.player);
+            lockId = t == null ? null : t.getUUID();
+            flash(mc, "Aim Assist: ON");
+        } else {
+            disable(mc, "OFF");
+        }
+    }
 
-        Player self = mc.player;
+    /** Turning it off always clears the lock. */
+    private static void disable(Minecraft mc, String text) {
+        enabled = false;
+        paused = false;
+        lockId = null;
+        resetSmooth();
+        flash(mc, "Aim Assist: " + text);
+    }
+
+    private static void onTick(Minecraft mc) {
+        try {
+            while (toggleKey.consumeClick()) setEnabled(mc, !enabled);
+            while (openKey.consumeClick()) mc.setScreenAndShow(new AimScreen());
+            tick++;
+            if (mc.player == null || mc.level == null) {
+                enabled = false;
+                paused = false;
+                lockId = null;
+                return;
+            }
+            if (!enabled) return;
+            Player self = mc.player;
+            if (self.isDeadOrDying()) { disable(mc, "OFF"); return; }
+
+            AbstractClientPlayer locked = lockId == null ? null : find(mc, lockId);
+            if (lockId != null && locked == null) lockId = null;      // left the area
+            if (locked != null && locked.isDeadOrDying()) {            // target died: turn off
+                disable(mc, "OFF (target died)");
+                return;
+            }
+
+            paused = AimConfig.weaponOnly && !holdingWeapon(self);
+            if (!paused) {
+                if (locked != null && (self.distanceTo(locked) > AimConfig.range
+                        || !self.hasLineOfSight(locked) || isFriend(locked))) {
+                    locked = null;                                     // unlock, stay on
+                    lockId = null;
+                    resetSmooth();
+                }
+                if (locked == null) {
+                    locked = acquire(mc, self);
+                    lockId = locked == null ? null : locked.getUUID();
+                }
+                if (locked != null && mc.mouseHandler.isMouseGrabbed()) aim(self, locked);
+            }
+            hud(mc, locked);
+        } catch (Throwable t) {
+            System.err.println("[aimassist] error: " + t);
+            t.printStackTrace();
+        }
+    }
+
+    // ---------- targeting ----------
+
+    private static AbstractClientPlayer find(Minecraft mc, UUID id) {
+        for (AbstractClientPlayer p : mc.level.players()) {
+            if (p.getUUID().equals(id)) return p;
+        }
+        return null;
+    }
+
+    private static boolean isFriend(Player p) {
+        return AimConfig.friendsSkip && AimConfig.isFriend(p.getName().getString());
+    }
+
+    /** The player closest to the crosshair, inside the lock angle, in range and in line of sight. */
+    private static AbstractClientPlayer acquire(Minecraft mc, Player self) {
         Vec3 eye = self.getEyePosition();
-        AABB box = self.getBoundingBox().inflate(RANGE);
-
-        LivingEntity target = mc.level.getEntitiesOfClass(LivingEntity.class, box, e ->
-                        e != self && e.isAlive() && !e.isSpectator()
-                                && (!playersOnly || e instanceof Player)
-                                && self.distanceTo(e) <= RANGE
-                                && self.hasLineOfSight(e))
-                .stream()
-                .min(Comparator.comparingDouble(self::distanceToSqr))
-                .orElse(null);
-
-        if (target == null) {
-            lastTarget = null;
-            return;
+        Vec3 look = self.getLookAngle();
+        double bestDot = Math.cos(Math.toRadians(AimConfig.lockAngle));
+        AbstractClientPlayer best = null;
+        for (AbstractClientPlayer p : mc.level.players()) {
+            if (p == self || !p.isAlive() || p.isSpectator() || isFriend(p)) continue;
+            if (self.distanceTo(p) > AimConfig.range) continue;
+            Vec3 to = p.getBoundingBox().getCenter().subtract(eye);
+            double len = to.length();
+            if (len < 1.0E-6) continue;
+            double dot = to.dot(look) / len;
+            if (dot > bestDot && self.hasLineOfSight(p)) { best = p; bestDot = dot; }
         }
-
-        float smoothing = speed / 100f;
-
-        // glide the aim point along the body instead of jumping
-        double wantFrac = desiredFraction(target, self);
-        if (target != lastTarget) {
-            lastTarget = target;
-            smoothFrac = 0.65; // start at the body, then glide to the chosen spot
-        }
-        double glide = 0.08 + 0.22 * smoothing;
-        smoothFrac += (wantFrac - smoothFrac) * glide;
-
-        Vec3 point = new Vec3(target.getX(),
-                target.getY() + target.getBbHeight() * smoothFrac,
-                target.getZ());
-
-        Vec3 aim = point.subtract(eye);
-        double horiz = Math.sqrt(aim.x * aim.x + aim.z * aim.z);
-        float wantYaw = (float) (Math.toDegrees(Math.atan2(aim.z, aim.x)) - 90.0);
-        float wantPitch = (float) -Math.toDegrees(Math.atan2(aim.y, horiz));
-
-        float maxStep = 2f + 38f * smoothing;
-
-        float dYaw = wrap(wantYaw - self.getYRot()) * smoothing;
-        float dPitch = (wantPitch - self.getXRot()) * smoothing;
-
-        self.setYRot(self.getYRot() + clamp(dYaw, maxStep));
-        self.setXRot(Math.max(-90f, Math.min(90f, self.getXRot() + clamp(dPitch, maxStep))));
+        return best;
     }
 
-    /** Fraction of the target's height (0 = feet, 1 = top) we want to aim at. */
-    private static double desiredFraction(LivingEntity t, Player self) {
+    /** Sword, axe, mace and trident are weapons. Bow, crossbow, spear and everything else are not. */
+    private static boolean holdingWeapon(Player p) {
+        ItemStack s = p.getMainHandItem();
+        if (s.isEmpty()) return false;
+        String id = s.getItem().getDescriptionId();
+        return id.endsWith("_sword") || id.endsWith("_axe") || id.endsWith(".mace") || id.endsWith(".trident");
+    }
+
+    // ---------- aiming ----------
+
+    private static void resetSmooth() {
+        lastAimId = null;
+        velYaw = 0f;
+        velPitch = 0f;
+    }
+
+    private static final float DEADZONE = 0.15f;
+    private static final float VEL_BLEND = 0.55f;
+
+    private static void aim(Player self, Player t) {
+        float k = Math.max(0.05f, Math.min(1f, (105 - AimConfig.smoothness) / 100f));
+        float ease = 0.05f + 0.95f * k * k;
+        float maxStep = 2f + 38f * k;
+        boolean vert = AimConfig.vertical;
+
+        Vec3 eye = self.getEyePosition();
+        double want = desiredFraction(t, self, eye);
+        if (!t.getUUID().equals(lastAimId)) {
+            lastAimId = t.getUUID();
+            smoothFrac = want;
+            velYaw = 0f;
+            velPitch = 0f;
+        }
+        smoothFrac += (want - smoothFrac) * (0.10 + 0.10 * k);
+
+        double ax = t.getX() - eye.x;
+        double ay = t.getY() + t.getBbHeight() * smoothFrac - eye.y;
+        double az = t.getZ() - eye.z;
+        double horiz = Math.sqrt(ax * ax + az * az);
+        float wantYaw = (float) (Math.toDegrees(Math.atan2(az, ax)) - 90.0);
+        float wantPitch = (float) -Math.toDegrees(Math.atan2(ay, horiz));
+
+        float dYaw = wrap(wantYaw - self.getYRot());
+        float dPitch = vert ? wantPitch - self.getXRot() : 0f;
+        if (Math.abs(dYaw) < DEADZONE) dYaw = 0f;
+        if (Math.abs(dPitch) < DEADZONE) dPitch = 0f;
+        if (dYaw == 0f && dPitch == 0f) { velYaw = 0f; velPitch = 0f; return; }
+
+        velYaw += (clamp(dYaw * ease, maxStep) - velYaw) * VEL_BLEND;
+        velPitch += (clamp(dPitch * ease, maxStep) - velPitch) * VEL_BLEND;
+        velYaw = clamp(velYaw, Math.abs(dYaw));
+        velPitch = clamp(velPitch, Math.abs(dPitch));
+
+        self.setYRot(self.getYRot() + velYaw);
+        if (vert) self.setXRot(Math.max(-90f, Math.min(90f, self.getXRot() + velPitch)));
+    }
+
+    /** Fraction of the target's height to aim at (0 = feet, 1 = top of head). */
+    private static double desiredFraction(Player t, Player self, Vec3 eye) {
         double h = Math.max(0.1, t.getBbHeight());
         double headFrac = Math.min(1.0, t.getEyeHeight() / h);
-
-        switch (part) {
-            case HEAD: return headFrac;
-            case BODY: return 0.65;
-            case LEGS: return 0.30;
-            case FEET: return 0.05;
+        switch (AimConfig.part) {
+            case 0: return headFrac;
+            case 1: return 0.65;
+            case 2: return 0.05;
             default: {
-                // pick the spot on the body closest to where you are already looking
-                Vec3 eye = self.getEyePosition();
                 Vec3 look = self.getLookAngle();
-                double best = 0.65;
-                double bestDot = -2;
+                double dx = t.getX() - eye.x, dz = t.getZ() - eye.z;
+                double best = 0.65, bestDot = -2;
                 for (double f = 0.05; f <= headFrac + 0.0001; f += 0.05) {
-                    Vec3 p = new Vec3(t.getX(), t.getY() + h * f, t.getZ());
-                    double dot = p.subtract(eye).normalize().dot(look);
+                    double dy = t.getY() + h * f - eye.y;
+                    double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                    if (len < 1.0E-6) continue;
+                    double dot = (dx * look.x + dy * look.y + dz * look.z) / len;
                     if (dot > bestDot) { bestDot = dot; best = f; }
                 }
                 return best;
@@ -248,11 +225,32 @@ public class AimAssistClient implements ClientModInitializer {
         return deg;
     }
 
-    private static float clamp(float v, float max) {
-        return Math.max(-max, Math.min(max, v));
+    private static float clamp(float v, float max) { return Math.max(-max, Math.min(max, v)); }
+
+    // ---------- display (above the hotbar) ----------
+
+    private static void flash(Minecraft mc, String text) {
+        if (AimConfig.displayText && mc.player != null) {
+            mc.player.displayClientMessage(Component.literal(text), true);
+        }
     }
 
-    private static void msg(Minecraft mc, String text) {
-        if (mc.player != null) mc.player.sendSystemMessage(Component.literal(text));
+    private static void hud(Minecraft mc, AbstractClientPlayer locked) {
+        if (!AimConfig.displayText || tick % 5 != 0) return;
+        StringBuilder sb = new StringBuilder();
+        if (AimConfig.showAssist) sb.append("Aim Assist: ").append(paused ? "PAUSED" : "ON");
+        if (AimConfig.showLock) {
+            sep(sb);
+            sb.append("Lock: ").append(locked == null ? "NONE" : paused ? "HELD" : "LOCKED");
+        }
+        if (AimConfig.showTarget) {
+            sep(sb);
+            sb.append("Target: ").append(locked == null ? "none" : locked.getName().getString());
+        }
+        if (sb.length() > 0) mc.player.displayClientMessage(Component.literal(sb.toString()), true);
+    }
+
+    private static void sep(StringBuilder sb) {
+        if (sb.length() > 0) sb.append(" | ");
     }
 }
