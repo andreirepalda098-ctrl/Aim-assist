@@ -26,14 +26,16 @@ public class AimAssistClient implements ClientModInitializer {
     private static boolean paused;                 // holding a non-weapon while the Weapon Filter is on
     private static UUID lockId;                    // locked player, kept while paused
     private static AbstractClientPlayer lockedRef; // cached entity of lockId (avoids a player scan every tick)
+    private static double lockDistSq;              // last known distance to the locked player
     private static int losFails;                   // consecutive failed line-of-sight checks
     private static int tick;
 
     // aim state
     private static volatile AbstractClientPlayer aimTarget; // set every tick, read every frame
     private static UUID lastAimId;
-    private static double smoothFrac = 0.65;
+    private static double smoothFrac = 0.65, osf = 0.65;
     private static double px, py, pz, vx, vy, vz;  // smoothed target position and velocity (per tick)
+    private static double opx, opy, opz;           // the smoothed position one tick earlier
     private static float velYaw, velPitch;         // current turn speed in degrees per second
     private static long lastFrameNs;
 
@@ -65,7 +67,7 @@ public class AimAssistClient implements ClientModInitializer {
             resetSmooth();
             hudText = "";
             AbstractClientPlayer t = acquire(mc, mc.player);
-            if (t != null) lock(t); else clearLock();
+            if (t != null) lock(mc.player, t); else clearLock();
             flash(mc, "Aim Assist: ON");
         } else {
             disable(mc, "OFF");
@@ -83,9 +85,10 @@ public class AimAssistClient implements ClientModInitializer {
         flash(mc, "Aim Assist: " + text);
     }
 
-    private static void lock(AbstractClientPlayer t) {
+    private static void lock(Player self, AbstractClientPlayer t) {
         lockId = t.getUUID();
         lockedRef = t;
+        lockDistSq = self.distanceToSqr(t);
         losFails = 0;
     }
 
@@ -112,10 +115,18 @@ public class AimAssistClient implements ClientModInitializer {
             if (self.isDeadOrDying()) { disable(mc, "OFF"); return; }
 
             AbstractClientPlayer locked = resolveLocked(mc);
-            if (lockId != null && locked == null) clearLock();         // left the area
-            if (locked != null && locked.isDeadOrDying()) {            // target died: turn off
-                disable(mc, "OFF (target died)");
-                return;
+            if (lockId != null && locked == null) {
+                // Servers often just remove a dead player. Gone while it was close = it died: turn off.
+                double r = AimConfig.range + 2.0;
+                if (lockDistSq <= r * r) { disable(mc, "OFF (target died)"); return; }
+                clearLock();                                           // went far away: unlock, stay on
+            }
+            if (locked != null) {
+                if (locked.isDeadOrDying() || locked.getHealth() <= 0f || locked.isSpectator()) {
+                    disable(mc, "OFF (target died)");                  // target died: turn off
+                    return;
+                }
+                lockDistSq = self.distanceToSqr(locked);
             }
 
             paused = AimConfig.weaponOnly && !holdingWeapon(self);
@@ -126,7 +137,7 @@ public class AimAssistClient implements ClientModInitializer {
                     // 4 times in a row before the lock is dropped (no flicker behind edges)
                     if (tick % 2 == 0) losFails = self.hasLineOfSight(locked) ? 0 : losFails + 1;
                     double r = AimConfig.range + 1.0;                  // margin: no flapping at the range edge
-                    if (self.distanceToSqr(locked) > r * r || losFails >= 4 || isFriend(locked)) {
+                    if (lockDistSq > r * r || losFails >= 4 || isFriend(locked)) {
                         clearLock();                                   // unlock, stay on
                         locked = null;
                         resetSmooth();
@@ -134,7 +145,7 @@ public class AimAssistClient implements ClientModInitializer {
                 }
                 if (locked == null && tick % 2 == 0) {
                     locked = acquire(mc, self);
-                    if (locked != null) lock(locked);
+                    if (locked != null) lock(self, locked);
                 }
                 canAim = locked != null && mc.mouseHandler.isMouseGrabbed();
                 if (canAim) track(self, locked);
@@ -213,7 +224,8 @@ public class AimAssistClient implements ClientModInitializer {
 
     /**
      * Runs every tick. Tracks the target with an alpha-beta filter, so network position steps
-     * (and a moving target) do not move the aim point. Produces a smooth position and velocity.
+     * (and a moving target) do not move the aim point. Keeps the previous state too, so the
+     * frame hook can blend between the two and the aim point never jumps.
      */
     private static void track(Player self, Player t) {
         float k = smoothK();
@@ -223,18 +235,23 @@ public class AimAssistClient implements ClientModInitializer {
         if (!t.getUUID().equals(lastAimId)) {
             lastAimId = t.getUUID();
             px = mx; py = my; pz = mz;
+            opx = mx; opy = my; opz = mz;
             vx = 0; vy = 0; vz = 0;
             smoothFrac = want;
+            osf = want;
             velYaw = 0f;
             velPitch = 0f;
             return;
         }
+        opx = px; opy = py; opz = pz;
+        osf = smoothFrac;
         double a = 0.35 + 0.35 * k;
         double b = 2.0 * (2.0 - a) - 4.0 * Math.sqrt(1.0 - a);
         px += vx; py += vy; pz += vz;                                  // predict
         double rx = mx - px, ry = my - py, rz = mz - pz;
         if (rx * rx + ry * ry + rz * rz > 16.0) {                      // teleported: start over
             px = mx; py = my; pz = mz;
+            opx = mx; opy = my; opz = mz;
             vx = 0; vy = 0; vz = 0;
         } else {
             px += a * rx; py += a * ry; pz += a * rz;                  // correct
@@ -264,8 +281,8 @@ public class AimAssistClient implements ClientModInitializer {
 
     /**
      * Runs every rendered frame and turns the view like mouse movement does:
-     * 1. the aim point is the smoothed target position, shown at the same moment the renderer shows it,
-     * 2. the crosshair is only pulled to the edge of a small dead zone around the aim point,
+     * 1. the aim point blends the last two tick states, exactly like the renderer, so it moves continuously,
+     * 2. the crosshair is only pulled to the edge of a small dead zone inside the hitbox,
      * 3. yaw and pitch move along one straight path, so they arrive together,
      * 4. each step is a share of the remaining angle (time based), so it can never overshoot,
      * 5. speeding up is rate limited, slowing down is immediate.
@@ -275,19 +292,22 @@ public class AimAssistClient implements ClientModInitializer {
         boolean vert = AimConfig.vertical;
 
         Vec3 eye = self.getEyePosition(pt);
-        double back = 1.0 - pt;                       // the renderer shows the state one tick back
-        double ax = (px - vx * back) - eye.x;
-        double az = (pz - vz * back) - eye.z;
+        double bx = opx + (px - opx) * pt;
+        double by = opy + (py - opy) * pt;
+        double bz = opz + (pz - opz) * pt;
+        double sf = osf + (smoothFrac - osf) * pt;
+        double ax = bx - eye.x;
+        double az = bz - eye.z;
         double hd = Math.sqrt(ax * ax + az * az);
-        double ay = (py - vy * back) + t.getBbHeight() * smoothFrac - eye.y;
+        double ay = by + t.getBbHeight() * sf - eye.y;
         float wantYaw = (float) (Math.toDegrees(Math.atan2(az, ax)) - 90.0);
         float wantPitch = (float) -Math.toDegrees(Math.atan2(ay, hd));
         float dYaw = wrap(wantYaw - self.getYRot());
         float dPitch = vert ? wantPitch - self.getXRot() : 0f;
 
-        // ----- dead zone (angle of 0.2 block at the target's distance, 0.4..5 degrees) -----
+        // ----- dead zone: 0.1 block at the target's distance, 0.4..2.5 degrees (well inside the hitbox) -----
         float dist = (float) Math.sqrt(dYaw * dYaw + dPitch * dPitch);
-        float dead = (float) Math.max(0.4, Math.min(5.0, Math.toDegrees(Math.atan2(0.2, Math.max(hd, 0.5)))));
+        float dead = (float) Math.max(0.4, Math.min(2.5, Math.toDegrees(Math.atan2(0.1, Math.max(hd, 0.5)))));
         if (dist <= dead) {
             velYaw = 0f;
             velPitch = 0f;
