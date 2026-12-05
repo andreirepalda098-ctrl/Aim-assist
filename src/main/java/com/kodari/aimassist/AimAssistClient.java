@@ -22,9 +22,11 @@ public class AimAssistClient implements ClientModInitializer {
     private static boolean paused;      // holding a non-weapon while the Weapon Filter is on
     private static UUID lockId;         // locked player, kept while paused
     private static int tick;
+    private static boolean losOk = true; // cached line of sight to the locked player
 
     private static UUID lastAimId;
     private static double smoothFrac = 0.65;
+    private static double fx, fz;        // filtered horizontal position of the target
     private static float velYaw, velPitch;
 
     @Override
@@ -48,6 +50,7 @@ public class AimAssistClient implements ClientModInitializer {
             resetSmooth();
             AbstractClientPlayer t = acquire(mc, mc.player);
             lockId = t == null ? null : t.getUUID();
+            losOk = true;
             flash(mc, "Aim Assist: ON");
         } else {
             disable(mc, "OFF");
@@ -87,15 +90,19 @@ public class AimAssistClient implements ClientModInitializer {
 
             paused = AimConfig.weaponOnly && !holdingWeapon(self);
             if (!paused) {
-                if (locked != null && (self.distanceTo(locked) > AimConfig.range
-                        || !self.hasLineOfSight(locked) || isFriend(locked))) {
-                    locked = null;                                     // unlock, stay on
-                    lockId = null;
-                    resetSmooth();
+                if (locked != null) {
+                    // the ray cast is the costly part, so it only runs every 3rd tick
+                    if (tick % 3 == 0) losOk = self.hasLineOfSight(locked);
+                    if (self.distanceTo(locked) > AimConfig.range || !losOk || isFriend(locked)) {
+                        locked = null;                                 // unlock, stay on
+                        lockId = null;
+                        resetSmooth();
+                    }
                 }
-                if (locked == null) {
+                if (locked == null && tick % 2 == 0) {
                     locked = acquire(mc, self);
                     lockId = locked == null ? null : locked.getUUID();
+                    losOk = true;
                 }
                 if (locked != null && mc.mouseHandler.isMouseGrabbed()) aim(self, locked);
             }
@@ -116,7 +123,8 @@ public class AimAssistClient implements ClientModInitializer {
     }
 
     private static boolean isFriend(Player p) {
-        return AimConfig.friendsSkip && AimConfig.isFriend(p.getName().getString());
+        return AimConfig.friendsSkip && !AimConfig.friends.isEmpty()
+                && AimConfig.isFriend(p.getName().getString());
     }
 
     /** The player closest to the crosshair, inside the lock angle, in range and in line of sight. */
@@ -158,8 +166,6 @@ public class AimAssistClient implements ClientModInitializer {
 
     private static void aim(Player self, Player t) {
         float k = Math.max(0.05f, Math.min(1f, (105 - AimConfig.smoothness) / 100f));
-        float ease = 0.05f + 0.95f * k * k;
-        float maxStep = 2f + 38f * k;
         boolean vert = AimConfig.vertical;
 
         Vec3 eye = self.getEyePosition();
@@ -167,31 +173,51 @@ public class AimAssistClient implements ClientModInitializer {
         if (!t.getUUID().equals(lastAimId)) {
             lastAimId = t.getUUID();
             smoothFrac = want;
+            fx = t.getX();
+            fz = t.getZ();
             velYaw = 0f;
             velPitch = 0f;
         }
         smoothFrac += (want - smoothFrac) * (0.10 + 0.10 * k);
 
-        double ax = t.getX() - eye.x;
-        double ay = t.getY() + t.getBbHeight() * smoothFrac - eye.y;
-        double az = t.getZ() - eye.z;
-        double horiz = Math.sqrt(ax * ax + az * az);
+        // Other players move in small network steps. Filtering their horizontal position
+        // removes that noise (also on laggy servers), so the yaw does not twitch.
+        double pf = 0.45 + 0.40 * k;
+        fx += (t.getX() - fx) * pf;
+        fz += (t.getZ() - fz) * pf;
+
+        double ax = fx - eye.x;
+        double az = fz - eye.z;
         float wantYaw = (float) (Math.toDegrees(Math.atan2(az, ax)) - 90.0);
-        float wantPitch = (float) -Math.toDegrees(Math.atan2(ay, horiz));
-
         float dYaw = wrap(wantYaw - self.getYRot());
-        float dPitch = vert ? wantPitch - self.getXRot() : 0f;
-        if (Math.abs(dYaw) < DEADZONE) dYaw = 0f;
-        if (Math.abs(dPitch) < DEADZONE) dPitch = 0f;
-        if (dYaw == 0f && dPitch == 0f) { velYaw = 0f; velPitch = 0f; return; }
 
-        velYaw += (clamp(dYaw * ease, maxStep) - velYaw) * VEL_BLEND;
+        // ----- yaw: never overshoots, speeds up gradually, slows down at once -----
+        float aYaw = Math.abs(dYaw);
+        float stepYaw = 0f;
+        if (aYaw >= 0.05f) {
+            float frac = 0.10f + 0.65f * k;          // share of the remaining angle turned per tick
+            float cap = 3f + 45f * k;
+            float accel = 1.0f + 10f * k;
+            float cur = Math.signum(velYaw) == Math.signum(dYaw) ? Math.abs(velYaw) : 0f;
+            float mag = Math.min(Math.min(aYaw * frac, cap), cur + accel);
+            stepYaw = Math.copySign(mag, dYaw);
+        }
+        velYaw = stepYaw;
+        if (stepYaw != 0f) self.setYRot(self.getYRot() + stepYaw);
+
+        // ----- pitch: unchanged -----
+        if (!vert) { velPitch = 0f; return; }
+        double rx = t.getX() - eye.x;
+        double rz = t.getZ() - eye.z;
+        double ay = t.getY() + t.getBbHeight() * smoothFrac - eye.y;
+        float wantPitch = (float) -Math.toDegrees(Math.atan2(ay, Math.sqrt(rx * rx + rz * rz)));
+        float dPitch = wantPitch - self.getXRot();
+        if (Math.abs(dPitch) < DEADZONE) { velPitch = 0f; return; }
+        float ease = 0.05f + 0.95f * k * k;
+        float maxStep = 2f + 38f * k;
         velPitch += (clamp(dPitch * ease, maxStep) - velPitch) * VEL_BLEND;
-        velYaw = clamp(velYaw, Math.abs(dYaw));
         velPitch = clamp(velPitch, Math.abs(dPitch));
-
-        self.setYRot(self.getYRot() + velYaw);
-        if (vert) self.setXRot(Math.max(-90f, Math.min(90f, self.getXRot() + velPitch)));
+        self.setXRot(Math.max(-90f, Math.min(90f, self.getXRot() + velPitch)));
     }
 
     /** Fraction of the target's height to aim at (0 = feet, 1 = top of head). */
