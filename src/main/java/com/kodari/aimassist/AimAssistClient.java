@@ -19,15 +19,21 @@ public class AimAssistClient implements ClientModInitializer {
     static KeyMapping toggleKey, openKey;
 
     private static boolean enabled;
-    private static boolean paused;      // holding a non-weapon while the Weapon Filter is on
-    private static UUID lockId;         // locked player, kept while paused
+    private static boolean paused;                 // holding a non-weapon while the Weapon Filter is on
+    private static UUID lockId;                    // locked player, kept while paused
+    private static AbstractClientPlayer lockedRef; // cached entity of lockId (avoids a player scan every tick)
+    private static int losFails;                   // consecutive failed line-of-sight checks
     private static int tick;
-    private static boolean losOk = true; // cached line of sight to the locked player
 
+    // aim state
     private static UUID lastAimId;
     private static double smoothFrac = 0.65;
-    private static double fx, fz;        // filtered horizontal position of the target
-    private static float velYaw, velPitch;
+    private static double px, py, pz, vx, vy, vz;  // smoothed target position and velocity (per tick)
+    private static float lastYawStep, lastPitchStep;
+
+    // display state
+    private static String hudText = "";
+    private static int hudSent;
 
     @Override
     public void onInitializeClient() {
@@ -48,9 +54,9 @@ public class AimAssistClient implements ClientModInitializer {
             enabled = true;
             paused = false;
             resetSmooth();
+            hudText = "";
             AbstractClientPlayer t = acquire(mc, mc.player);
-            lockId = t == null ? null : t.getUUID();
-            losOk = true;
+            if (t != null) lock(t); else clearLock();
             flash(mc, "Aim Assist: ON");
         } else {
             disable(mc, "OFF");
@@ -61,9 +67,22 @@ public class AimAssistClient implements ClientModInitializer {
     private static void disable(Minecraft mc, String text) {
         enabled = false;
         paused = false;
-        lockId = null;
+        clearLock();
         resetSmooth();
+        hudText = "";
         flash(mc, "Aim Assist: " + text);
+    }
+
+    private static void lock(AbstractClientPlayer t) {
+        lockId = t.getUUID();
+        lockedRef = t;
+        losFails = 0;
+    }
+
+    private static void clearLock() {
+        lockId = null;
+        lockedRef = null;
+        losFails = 0;
     }
 
     private static void onTick(Minecraft mc) {
@@ -74,38 +93,44 @@ public class AimAssistClient implements ClientModInitializer {
             if (mc.player == null || mc.level == null) {
                 enabled = false;
                 paused = false;
-                lockId = null;
+                clearLock();
                 return;
             }
             if (!enabled) return;
             Player self = mc.player;
             if (self.isDeadOrDying()) { disable(mc, "OFF"); return; }
 
-            AbstractClientPlayer locked = lockId == null ? null : find(mc, lockId);
-            if (lockId != null && locked == null) lockId = null;      // left the area
+            AbstractClientPlayer locked = resolveLocked(mc);
+            if (lockId != null && locked == null) clearLock();         // left the area
             if (locked != null && locked.isDeadOrDying()) {            // target died: turn off
                 disable(mc, "OFF (target died)");
                 return;
             }
 
             paused = AimConfig.weaponOnly && !holdingWeapon(self);
+            boolean aimed = false;
             if (!paused) {
                 if (locked != null) {
-                    // the ray cast is the costly part, so it only runs every 3rd tick
-                    if (tick % 3 == 0) losOk = self.hasLineOfSight(locked);
-                    if (self.distanceTo(locked) > AimConfig.range || !losOk || isFriend(locked)) {
-                        locked = null;                                 // unlock, stay on
-                        lockId = null;
+                    // the ray cast is the costly check, so it runs every 2nd tick and must fail
+                    // 4 times in a row before the lock is dropped (no flicker behind edges)
+                    if (tick % 2 == 0) losFails = self.hasLineOfSight(locked) ? 0 : losFails + 1;
+                    double r = AimConfig.range + 1.0;                  // margin: no flapping at the range edge
+                    if (self.distanceToSqr(locked) > r * r || losFails >= 4 || isFriend(locked)) {
+                        clearLock();                                   // unlock, stay on
+                        locked = null;
                         resetSmooth();
                     }
                 }
                 if (locked == null && tick % 2 == 0) {
                     locked = acquire(mc, self);
-                    lockId = locked == null ? null : locked.getUUID();
-                    losOk = true;
+                    if (locked != null) lock(locked);
                 }
-                if (locked != null && mc.mouseHandler.isMouseGrabbed()) aim(self, locked);
+                if (locked != null && mc.mouseHandler.isMouseGrabbed()) {
+                    aim(self, locked);
+                    aimed = true;
+                }
             }
+            if (!aimed) resetSmooth();                                 // paused or no target: restart cleanly
             hud(mc, locked);
         } catch (Throwable t) {
             System.err.println("[aimassist] error: " + t);
@@ -114,6 +139,16 @@ public class AimAssistClient implements ClientModInitializer {
     }
 
     // ---------- targeting ----------
+
+    private static AbstractClientPlayer resolveLocked(Minecraft mc) {
+        if (lockId == null) return null;
+        AbstractClientPlayer c = lockedRef;
+        if (c == null || c.isRemoved() || !c.getUUID().equals(lockId)) {
+            c = find(mc, lockId);
+            lockedRef = c;
+        }
+        return c;
+    }
 
     private static AbstractClientPlayer find(Minecraft mc, UUID id) {
         for (AbstractClientPlayer p : mc.level.players()) {
@@ -132,15 +167,16 @@ public class AimAssistClient implements ClientModInitializer {
         Vec3 eye = self.getEyePosition();
         Vec3 look = self.getLookAngle();
         double bestDot = Math.cos(Math.toRadians(AimConfig.lockAngle));
+        double r2 = (double) AimConfig.range * AimConfig.range;
         AbstractClientPlayer best = null;
         for (AbstractClientPlayer p : mc.level.players()) {
-            if (p == self || !p.isAlive() || p.isSpectator() || isFriend(p)) continue;
-            if (self.distanceTo(p) > AimConfig.range) continue;
+            if (p == self || !p.isAlive() || p.isSpectator()) continue;
+            if (self.distanceToSqr(p) > r2) continue;
             Vec3 to = p.getBoundingBox().getCenter().subtract(eye);
             double len = to.length();
             if (len < 1.0E-6) continue;
             double dot = to.dot(look) / len;
-            if (dot > bestDot && self.hasLineOfSight(p)) { best = p; bestDot = dot; }
+            if (dot > bestDot && !isFriend(p) && self.hasLineOfSight(p)) { best = p; bestDot = dot; }
         }
         return best;
     }
@@ -157,67 +193,94 @@ public class AimAssistClient implements ClientModInitializer {
 
     private static void resetSmooth() {
         lastAimId = null;
-        velYaw = 0f;
-        velPitch = 0f;
+        lastYawStep = 0f;
+        lastPitchStep = 0f;
     }
 
-    private static final float DEADZONE = 0.15f;
-    private static final float VEL_BLEND = 0.55f;
-
+    /**
+     * One controller for both axes:
+     * 1. the target position is tracked with an alpha-beta filter, so network position steps do not move the aim,
+     * 2. the crosshair is only pulled to the edge of a small dead zone around the aim point (no endless micro corrections),
+     * 3. yaw and pitch are moved along one straight path by the same step, so they arrive together,
+     * 4. each step is a fraction of the remaining angle, so it can never overshoot,
+     * 5. speeding up is rate limited (smooth start), slowing down is immediate.
+     */
     private static void aim(Player self, Player t) {
         float k = Math.max(0.05f, Math.min(1f, (105 - AimConfig.smoothness) / 100f));
         boolean vert = AimConfig.vertical;
 
         Vec3 eye = self.getEyePosition();
         double want = desiredFraction(t, self, eye);
+
+        // ----- 1. smoothed target track -----
+        double mx = t.getX(), my = t.getY(), mz = t.getZ();
         if (!t.getUUID().equals(lastAimId)) {
             lastAimId = t.getUUID();
+            px = mx; py = my; pz = mz;
+            vx = 0; vy = 0; vz = 0;
             smoothFrac = want;
-            fx = t.getX();
-            fz = t.getZ();
-            velYaw = 0f;
-            velPitch = 0f;
+            lastYawStep = 0f;
+            lastPitchStep = 0f;
+        } else {
+            double a = 0.35 + 0.35 * k;
+            double b = 2.0 * (2.0 - a) - 4.0 * Math.sqrt(1.0 - a);
+            px += vx; py += vy; pz += vz;                              // predict
+            double rx = mx - px, ry = my - py, rz = mz - pz;
+            if (rx * rx + ry * ry + rz * rz > 16.0) {                  // teleported: start over
+                px = mx; py = my; pz = mz;
+                vx = 0; vy = 0; vz = 0;
+            } else {
+                px += a * rx; py += a * ry; pz += a * rz;              // correct
+                vx += b * rx; vy += b * ry; vz += b * rz;
+            }
+            smoothFrac += (want - smoothFrac) * (0.10 + 0.10 * k);
         }
-        smoothFrac += (want - smoothFrac) * (0.10 + 0.10 * k);
 
-        // Other players move in small network steps. Filtering their horizontal position
-        // removes that noise (also on laggy servers), so the yaw does not twitch.
-        double pf = 0.45 + 0.40 * k;
-        fx += (t.getX() - fx) * pf;
-        fz += (t.getZ() - fz) * pf;
-
-        double ax = fx - eye.x;
-        double az = fz - eye.z;
+        double ax = px - eye.x;
+        double az = pz - eye.z;
+        double hd = Math.sqrt(ax * ax + az * az);
+        double ay = py + t.getBbHeight() * smoothFrac - eye.y;
         float wantYaw = (float) (Math.toDegrees(Math.atan2(az, ax)) - 90.0);
+        float wantPitch = (float) -Math.toDegrees(Math.atan2(ay, hd));
         float dYaw = wrap(wantYaw - self.getYRot());
+        float dPitch = vert ? wantPitch - self.getXRot() : 0f;
 
-        // ----- yaw: never overshoots, speeds up gradually, slows down at once -----
-        float aYaw = Math.abs(dYaw);
-        float stepYaw = 0f;
-        if (aYaw >= 0.05f) {
-            float frac = 0.10f + 0.65f * k;          // share of the remaining angle turned per tick
-            float cap = 3f + 45f * k;
-            float accel = 1.0f + 10f * k;
-            float cur = Math.signum(velYaw) == Math.signum(dYaw) ? Math.abs(velYaw) : 0f;
-            float mag = Math.min(Math.min(aYaw * frac, cap), cur + accel);
-            stepYaw = Math.copySign(mag, dYaw);
+        // ----- 2. dead zone (angle of 0.2 block at the target's distance, 0.4..5 degrees) -----
+        float dist = (float) Math.sqrt(dYaw * dYaw + dPitch * dPitch);
+        float dead = (float) Math.max(0.4, Math.min(5.0, Math.toDegrees(Math.atan2(0.2, Math.max(hd, 0.5)))));
+        if (dist <= dead) {
+            lastYawStep = 0f;
+            lastPitchStep = 0f;
+            return;
         }
-        velYaw = stepYaw;
-        if (stepYaw != 0f) self.setYRot(self.getYRot() + stepYaw);
+        float err = dist - dead;                                       // aim for the edge of the dead zone
+        float keep = err / dist;
+        dYaw *= keep;
+        dPitch *= keep;
 
-        // ----- pitch: unchanged -----
-        if (!vert) { velPitch = 0f; return; }
-        double rx = t.getX() - eye.x;
-        double rz = t.getZ() - eye.z;
-        double ay = t.getY() + t.getBbHeight() * smoothFrac - eye.y;
-        float wantPitch = (float) -Math.toDegrees(Math.atan2(ay, Math.sqrt(rx * rx + rz * rz)));
-        float dPitch = wantPitch - self.getXRot();
-        if (Math.abs(dPitch) < DEADZONE) { velPitch = 0f; return; }
-        float ease = 0.05f + 0.95f * k * k;
-        float maxStep = 2f + 38f * k;
-        velPitch += (clamp(dPitch * ease, maxStep) - velPitch) * VEL_BLEND;
-        velPitch = clamp(velPitch, Math.abs(dPitch));
-        self.setXRot(Math.max(-90f, Math.min(90f, self.getXRot() + velPitch)));
+        // ----- 3 + 4. same step for both axes, a fraction of the remaining angle -----
+        float frac = 0.12f + 0.60f * k;
+        float cap = 4f + 40f * k;
+        float accel = 1.2f + 10f * k;
+        float mag = Math.min(err * frac, cap);
+        float sy = dYaw * (mag / err);
+        float sp = dPitch * (mag / err);
+
+        // ----- 5. limit speeding up only -----
+        float dsy = sy - lastYawStep;
+        float dsp = sp - lastPitchStep;
+        float dl = (float) Math.sqrt(dsy * dsy + dsp * dsp);
+        float curMag = (float) Math.sqrt(lastYawStep * lastYawStep + lastPitchStep * lastPitchStep);
+        if (mag > curMag && dl > accel) {
+            float s = accel / dl;
+            sy = lastYawStep + dsy * s;
+            sp = lastPitchStep + dsp * s;
+        }
+
+        self.setYRot(self.getYRot() + sy);
+        if (vert) self.setXRot(Math.max(-90f, Math.min(90f, self.getXRot() + sp)));
+        lastYawStep = sy;
+        lastPitchStep = sp;
     }
 
     /** Fraction of the target's height to aim at (0 = feet, 1 = top of head). */
@@ -251,8 +314,6 @@ public class AimAssistClient implements ClientModInitializer {
         return deg;
     }
 
-    private static float clamp(float v, float max) { return Math.max(-max, Math.min(max, v)); }
-
     // ---------- display (above the hotbar) ----------
 
     private static void flash(Minecraft mc, String text) {
@@ -261,6 +322,7 @@ public class AimAssistClient implements ClientModInitializer {
         }
     }
 
+    /** Rebuilt every 5th tick, only sent when it changed (or every 2 s to keep it on screen). */
     private static void hud(Minecraft mc, AbstractClientPlayer locked) {
         if (!AimConfig.displayText || tick % 5 != 0) return;
         StringBuilder sb = new StringBuilder();
@@ -273,7 +335,12 @@ public class AimAssistClient implements ClientModInitializer {
             sep(sb);
             sb.append("Target: ").append(locked == null ? "none" : locked.getName().getString());
         }
-        if (sb.length() > 0) mc.player.displayClientMessage(Component.literal(sb.toString()), true);
+        if (sb.length() == 0) return;
+        String text = sb.toString();
+        if (text.equals(hudText) && tick - hudSent < 40) return;
+        hudText = text;
+        hudSent = tick;
+        mc.player.displayClientMessage(Component.literal(text), true);
     }
 
     private static void sep(StringBuilder sb) {
