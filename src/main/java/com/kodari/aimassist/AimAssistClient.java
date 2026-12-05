@@ -5,8 +5,12 @@ import java.util.UUID;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
+import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
@@ -26,10 +30,12 @@ public class AimAssistClient implements ClientModInitializer {
     private static int tick;
 
     // aim state
+    private static volatile AbstractClientPlayer aimTarget; // set every tick, read every frame
     private static UUID lastAimId;
     private static double smoothFrac = 0.65;
     private static double px, py, pz, vx, vy, vz;  // smoothed target position and velocity (per tick)
-    private static float lastYawStep, lastPitchStep;
+    private static float velYaw, velPitch;         // current turn speed in degrees per second
+    private static long lastFrameNs;
 
     // display state
     private static String hudText = "";
@@ -44,6 +50,9 @@ public class AimAssistClient implements ClientModInitializer {
         openKey = KeyBindingHelper.registerKeyBinding(
                 new KeyMapping("key.aimassist.open", InputConstants.KEY_RSHIFT, cat));
         ClientTickEvents.END_CLIENT_TICK.register(AimAssistClient::onTick);
+        // runs once per rendered frame: the view is turned every frame, like real mouse movement
+        HudElementRegistry.attachElementBefore(VanillaHudElements.CHAT,
+                Identifier.fromNamespaceAndPath("aimassist", "aim"), AimAssistClient::onFrame);
     }
 
     static boolean isEnabled() { return enabled; }
@@ -67,6 +76,7 @@ public class AimAssistClient implements ClientModInitializer {
     private static void disable(Minecraft mc, String text) {
         enabled = false;
         paused = false;
+        aimTarget = null;
         clearLock();
         resetSmooth();
         hudText = "";
@@ -93,6 +103,7 @@ public class AimAssistClient implements ClientModInitializer {
             if (mc.player == null || mc.level == null) {
                 enabled = false;
                 paused = false;
+                aimTarget = null;
                 clearLock();
                 return;
             }
@@ -108,7 +119,7 @@ public class AimAssistClient implements ClientModInitializer {
             }
 
             paused = AimConfig.weaponOnly && !holdingWeapon(self);
-            boolean aimed = false;
+            boolean canAim = false;
             if (!paused) {
                 if (locked != null) {
                     // the ray cast is the costly check, so it runs every 2nd tick and must fail
@@ -125,12 +136,11 @@ public class AimAssistClient implements ClientModInitializer {
                     locked = acquire(mc, self);
                     if (locked != null) lock(locked);
                 }
-                if (locked != null && mc.mouseHandler.isMouseGrabbed()) {
-                    aim(self, locked);
-                    aimed = true;
-                }
+                canAim = locked != null && mc.mouseHandler.isMouseGrabbed();
+                if (canAim) track(self, locked);
             }
-            if (!aimed) resetSmooth();                                 // paused or no target: restart cleanly
+            aimTarget = canAim ? locked : null;                        // the frame hook turns the view
+            if (!canAim) resetSmooth();                                // paused or no target: restart cleanly
             hud(mc, locked);
         } catch (Throwable t) {
             System.err.println("[aimassist] error: " + t);
@@ -193,94 +203,134 @@ public class AimAssistClient implements ClientModInitializer {
 
     private static void resetSmooth() {
         lastAimId = null;
-        lastYawStep = 0f;
-        lastPitchStep = 0f;
+        velYaw = 0f;
+        velPitch = 0f;
+    }
+
+    private static float smoothK() {
+        return Math.max(0.05f, Math.min(1f, (105 - AimConfig.smoothness) / 100f));
     }
 
     /**
-     * One controller for both axes:
-     * 1. the target position is tracked with an alpha-beta filter, so network position steps do not move the aim,
-     * 2. the crosshair is only pulled to the edge of a small dead zone around the aim point (no endless micro corrections),
-     * 3. yaw and pitch are moved along one straight path by the same step, so they arrive together,
-     * 4. each step is a fraction of the remaining angle, so it can never overshoot,
-     * 5. speeding up is rate limited (smooth start), slowing down is immediate.
+     * Runs every tick. Tracks the target with an alpha-beta filter, so network position steps
+     * (and a moving target) do not move the aim point. Produces a smooth position and velocity.
      */
-    private static void aim(Player self, Player t) {
-        float k = Math.max(0.05f, Math.min(1f, (105 - AimConfig.smoothness) / 100f));
-        boolean vert = AimConfig.vertical;
-
+    private static void track(Player self, Player t) {
+        float k = smoothK();
         Vec3 eye = self.getEyePosition();
         double want = desiredFraction(t, self, eye);
-
-        // ----- 1. smoothed target track -----
         double mx = t.getX(), my = t.getY(), mz = t.getZ();
         if (!t.getUUID().equals(lastAimId)) {
             lastAimId = t.getUUID();
             px = mx; py = my; pz = mz;
             vx = 0; vy = 0; vz = 0;
             smoothFrac = want;
-            lastYawStep = 0f;
-            lastPitchStep = 0f;
-        } else {
-            double a = 0.35 + 0.35 * k;
-            double b = 2.0 * (2.0 - a) - 4.0 * Math.sqrt(1.0 - a);
-            px += vx; py += vy; pz += vz;                              // predict
-            double rx = mx - px, ry = my - py, rz = mz - pz;
-            if (rx * rx + ry * ry + rz * rz > 16.0) {                  // teleported: start over
-                px = mx; py = my; pz = mz;
-                vx = 0; vy = 0; vz = 0;
-            } else {
-                px += a * rx; py += a * ry; pz += a * rz;              // correct
-                vx += b * rx; vy += b * ry; vz += b * rz;
-            }
-            smoothFrac += (want - smoothFrac) * (0.10 + 0.10 * k);
+            velYaw = 0f;
+            velPitch = 0f;
+            return;
         }
+        double a = 0.35 + 0.35 * k;
+        double b = 2.0 * (2.0 - a) - 4.0 * Math.sqrt(1.0 - a);
+        px += vx; py += vy; pz += vz;                                  // predict
+        double rx = mx - px, ry = my - py, rz = mz - pz;
+        if (rx * rx + ry * ry + rz * rz > 16.0) {                      // teleported: start over
+            px = mx; py = my; pz = mz;
+            vx = 0; vy = 0; vz = 0;
+        } else {
+            px += a * rx; py += a * ry; pz += a * rz;                  // correct
+            vx += b * rx; vy += b * ry; vz += b * rz;
+        }
+        smoothFrac += (want - smoothFrac) * (0.10 + 0.10 * k);
+    }
 
-        double ax = px - eye.x;
-        double az = pz - eye.z;
+    private static void onFrame(GuiGraphics g, DeltaTracker delta) {
+        long now = System.nanoTime();
+        float dt = lastFrameNs == 0L ? 0f : (now - lastFrameNs) / 1.0E9f;
+        lastFrameNs = now;
+        AbstractClientPlayer t = aimTarget;
+        Minecraft mc = Minecraft.getInstance();
+        if (t == null || !enabled || mc.player == null || mc.level == null || mc.screen != null
+                || !mc.mouseHandler.isMouseGrabbed() || t.isRemoved() || dt <= 0f) {
+            velYaw = 0f;
+            velPitch = 0f;
+            return;
+        }
+        try {
+            aimFrame(mc.player, t, delta.getGameTimeDeltaPartialTick(false), Math.min(dt, 0.1f));
+        } catch (Throwable e) {
+            System.err.println("[aimassist] frame error: " + e);
+        }
+    }
+
+    /**
+     * Runs every rendered frame and turns the view like mouse movement does:
+     * 1. the aim point is the smoothed target position, shown at the same moment the renderer shows it,
+     * 2. the crosshair is only pulled to the edge of a small dead zone around the aim point,
+     * 3. yaw and pitch move along one straight path, so they arrive together,
+     * 4. each step is a share of the remaining angle (time based), so it can never overshoot,
+     * 5. speeding up is rate limited, slowing down is immediate.
+     */
+    private static void aimFrame(Player self, Player t, float pt, float dt) {
+        float k = smoothK();
+        boolean vert = AimConfig.vertical;
+
+        Vec3 eye = self.getEyePosition(pt);
+        double back = 1.0 - pt;                       // the renderer shows the state one tick back
+        double ax = (px - vx * back) - eye.x;
+        double az = (pz - vz * back) - eye.z;
         double hd = Math.sqrt(ax * ax + az * az);
-        double ay = py + t.getBbHeight() * smoothFrac - eye.y;
+        double ay = (py - vy * back) + t.getBbHeight() * smoothFrac - eye.y;
         float wantYaw = (float) (Math.toDegrees(Math.atan2(az, ax)) - 90.0);
         float wantPitch = (float) -Math.toDegrees(Math.atan2(ay, hd));
         float dYaw = wrap(wantYaw - self.getYRot());
         float dPitch = vert ? wantPitch - self.getXRot() : 0f;
 
-        // ----- 2. dead zone (angle of 0.2 block at the target's distance, 0.4..5 degrees) -----
+        // ----- dead zone (angle of 0.2 block at the target's distance, 0.4..5 degrees) -----
         float dist = (float) Math.sqrt(dYaw * dYaw + dPitch * dPitch);
         float dead = (float) Math.max(0.4, Math.min(5.0, Math.toDegrees(Math.atan2(0.2, Math.max(hd, 0.5)))));
         if (dist <= dead) {
-            lastYawStep = 0f;
-            lastPitchStep = 0f;
+            velYaw = 0f;
+            velPitch = 0f;
             return;
         }
-        float err = dist - dead;                                       // aim for the edge of the dead zone
+        float err = dist - dead;                      // aim for the edge of the dead zone
         float keep = err / dist;
         dYaw *= keep;
         dPitch *= keep;
 
-        // ----- 3 + 4. same step for both axes, a fraction of the remaining angle -----
+        // ----- share of the remaining angle per frame (same feel as 12..72 percent per 50 ms tick) -----
         float frac = 0.12f + 0.60f * k;
-        float cap = 4f + 40f * k;
-        float accel = 1.2f + 10f * k;
-        float mag = Math.min(err * frac, cap);
-        float sy = dYaw * (mag / err);
-        float sp = dPitch * (mag / err);
+        float tau = (float) (0.05 / -Math.log(1.0 - frac));
+        float share = 1f - (float) Math.exp(-dt / tau);
+        float sy = dYaw * share;
+        float sp = dPitch * share;
 
-        // ----- 5. limit speeding up only -----
-        float dsy = sy - lastYawStep;
-        float dsp = sp - lastPitchStep;
-        float dl = (float) Math.sqrt(dsy * dsy + dsp * dsp);
-        float curMag = (float) Math.sqrt(lastYawStep * lastYawStep + lastPitchStep * lastPitchStep);
-        if (mag > curMag && dl > accel) {
-            float s = accel / dl;
-            sy = lastYawStep + dsy * s;
-            sp = lastPitchStep + dsp * s;
+        // ----- speed cap (degrees per second) -----
+        float cap = (4f + 40f * k) * 20f * dt;
+        float mag = (float) Math.sqrt(sy * sy + sp * sp);
+        if (mag > cap) {
+            float s = cap / mag;
+            sy *= s;
+            sp *= s;
         }
 
-        self.setYRot(self.getYRot() + sy);
-        if (vert) self.setXRot(Math.max(-90f, Math.min(90f, self.getXRot() + sp)));
-        lastYawStep = sy;
-        lastPitchStep = sp;
+        // ----- limit speeding up only -----
+        float vdy = sy / dt, vdp = sp / dt;
+        float dvy = vdy - velYaw, dvp = vdp - velPitch;
+        float dv = (float) Math.sqrt(dvy * dvy + dvp * dvp);
+        float curSpeed = (float) Math.sqrt(velYaw * velYaw + velPitch * velPitch);
+        float newSpeed = (float) Math.sqrt(vdy * vdy + vdp * vdp);
+        float maxDv = (1.2f + 10f * k) * 400f * dt;
+        if (newSpeed > curSpeed && dv > maxDv) {
+            float s = maxDv / dv;
+            vdy = velYaw + dvy * s;
+            vdp = velPitch + dvp * s;
+        }
+        velYaw = vdy;
+        velPitch = vdp;
+
+        // same call the mouse uses: turns yRot/xRot and their previous values together (0.15 = mouse scale)
+        self.turn(vdy * dt / 0.15, vdp * dt / 0.15);
     }
 
     /** Fraction of the target's height to aim at (0 = feet, 1 = top of head). */
