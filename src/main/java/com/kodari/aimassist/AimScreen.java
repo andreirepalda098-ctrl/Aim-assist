@@ -75,7 +75,11 @@ public class AimScreen extends Screen {
                 .bounds(x, y + 28, w, 20).build());
         refreshBind();
         sw(x, y + 56, w, "Vertical Aim", () -> AimConfig.vertical, v -> AimConfig.vertical = v);
-        note(x, y + 84, w, "Toggle locks the player near your crosshair");
+        addRenderableWidget(Button.builder(viewText(), b -> {
+            AimConfig.allAround = !AimConfig.allAround;
+            b.setMessage(viewText());
+        }).bounds(x, y + 84, w, 20).build());
+        note(x, y + 112, w, "Toggle locks the player near your crosshair");
     }
 
     private void target(int x, int y, int w) {
@@ -152,6 +156,10 @@ public class AimScreen extends Screen {
 
     private static Component partText() {
         return Component.literal("Aim Part: " + AimConfig.PARTS[AimConfig.part]);
+    }
+
+    private static Component viewText() {
+        return Component.literal("Aim View: " + (AimConfig.allAround ? "All around" : "Front only"));
     }
 
     private static Component friendText(String name) {

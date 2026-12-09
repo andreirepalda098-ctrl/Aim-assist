@@ -19,6 +19,7 @@ final class AimConfig {
     static boolean weaponOnly = false;   // Weapon Filter
     static boolean friendsSkip = true;
     static boolean vertical = true;
+    static boolean allAround = true;     // Aim View: true = also aim behind you, false = front only
     static boolean displayText = true;   // global Display Text
     static boolean showAssist = true;
     static boolean showLock = true;
@@ -64,6 +65,7 @@ final class AimConfig {
             weaponOnly = bool(p, "weaponOnly", weaponOnly);
             friendsSkip = bool(p, "friendsSkip", friendsSkip);
             vertical = bool(p, "vertical", vertical);
+            allAround = bool(p, "allAround", allAround);
             displayText = bool(p, "displayText", displayText);
             showAssist = bool(p, "showAssist", showAssist);
             showLock = bool(p, "showLock", showLock);
@@ -87,6 +89,7 @@ final class AimConfig {
             p.setProperty("weaponOnly", String.valueOf(weaponOnly));
             p.setProperty("friendsSkip", String.valueOf(friendsSkip));
             p.setProperty("vertical", String.valueOf(vertical));
+            p.setProperty("allAround", String.valueOf(allAround));
             p.setProperty("displayText", String.valueOf(displayText));
             p.setProperty("showAssist", String.valueOf(showAssist));
             p.setProperty("showLock", String.valueOf(showLock));

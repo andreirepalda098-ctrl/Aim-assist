@@ -14,20 +14,34 @@ import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.Vec3;
 
-/** Aim Assist: toggle locks the player nearest the crosshair until they die. */
+/**
+ * Aim Assist: toggle locks the player nearest the crosshair.
+ * The lock only ends when the target dies or Aim Assist is turned off.
+ */
 public class AimAssistClient implements ClientModInitializer {
     static KeyMapping toggleKey, openKey;
 
+    /** Aim View "Front only": targets more than this angle away from where you look are not aimed at. */
+    private static final double FRONT_COS = Math.cos(Math.toRadians(75.0));
+
     private static boolean enabled;
     private static boolean paused;                 // holding a non-weapon while the Weapon Filter is on
-    private static UUID lockId;                    // locked player, kept while paused
+    private static boolean aimingNow;              // the view is being turned this tick
+    private static UUID lockId;                    // locked player, kept for the whole lock
+    private static String lockName = "";
     private static AbstractClientPlayer lockedRef; // cached entity of lockId (avoids a player scan every tick)
     private static double lockDistSq;              // last known distance to the locked player
+    private static boolean outOfRange;             // range check with hysteresis
     private static int losFails;                   // consecutive failed line-of-sight checks
+    private static boolean lockSeen;               // lastL* hold a valid previous position
+    private static double lastLx, lastLy, lastLz;  // locked player's position one tick ago
     private static int tick;
 
     // aim state
@@ -64,6 +78,7 @@ public class AimAssistClient implements ClientModInitializer {
         if (on) {
             enabled = true;
             paused = false;
+            aimingNow = false;
             resetSmooth();
             hudText = "";
             AbstractClientPlayer t = acquire(mc, mc.player);
@@ -78,6 +93,7 @@ public class AimAssistClient implements ClientModInitializer {
     private static void disable(Minecraft mc, String text) {
         enabled = false;
         paused = false;
+        aimingNow = false;
         aimTarget = null;
         clearLock();
         resetSmooth();
@@ -87,15 +103,20 @@ public class AimAssistClient implements ClientModInitializer {
 
     private static void lock(Player self, AbstractClientPlayer t) {
         lockId = t.getUUID();
+        lockName = t.getName().getString();
         lockedRef = t;
         lockDistSq = self.distanceToSqr(t);
+        outOfRange = false;
         losFails = 0;
+        lockSeen = false;
     }
 
     private static void clearLock() {
         lockId = null;
         lockedRef = null;
+        outOfRange = false;
         losFails = 0;
+        lockSeen = false;
     }
 
     private static void onTick(Minecraft mc) {
@@ -106,6 +127,7 @@ public class AimAssistClient implements ClientModInitializer {
             if (mc.player == null || mc.level == null) {
                 enabled = false;
                 paused = false;
+                aimingNow = false;
                 aimTarget = null;
                 clearLock();
                 return;
@@ -116,14 +138,29 @@ public class AimAssistClient implements ClientModInitializer {
 
             AbstractClientPlayer locked = resolveLocked(mc);
             if (lockId != null && locked == null) {
+                lockSeen = false;
                 // Servers often just remove a dead player. Gone while it was close = it died: turn off.
+                // Gone while far away: keep the lock and wait for the player to come back into view.
                 double r = AimConfig.range + 2.0;
                 if (lockDistSq <= r * r) { disable(mc, "OFF (target died)"); return; }
-                clearLock();                                           // went far away: unlock, stay on
             }
             if (locked != null) {
                 if (locked.isDeadOrDying() || locked.getHealth() <= 0f || locked.isSpectator()) {
-                    disable(mc, "OFF (target died)");                  // target died: turn off
+                    disable(mc, "OFF (target died)");
+                    return;
+                }
+                // an ender pearl thrown by the locked player, or a long jump in one tick (teleport): turn off
+                double jump = 0.0;
+                if (lockSeen) {
+                    double dx = locked.getX() - lastLx, dy = locked.getY() - lastLy, dz = locked.getZ() - lastLz;
+                    jump = dx * dx + dy * dy + dz * dz;
+                }
+                lastLx = locked.getX();
+                lastLy = locked.getY();
+                lastLz = locked.getZ();
+                lockSeen = true;
+                if (jump > 144.0 || (tick % 2 == 0 && pearlFrom(mc, locked))) {
+                    disable(mc, "OFF (target pearl)");
                     return;
                 }
                 lockDistSq = self.distanceToSqr(locked);
@@ -133,26 +170,25 @@ public class AimAssistClient implements ClientModInitializer {
             boolean canAim = false;
             if (!paused) {
                 if (locked != null) {
-                    // the ray cast is the costly check, so it runs every 2nd tick and must fail
-                    // 4 times in a row before the lock is dropped (no flicker behind edges)
+                    // the lock stays; aiming only pauses while the target is out of range, hidden or out of view
                     if (tick % 2 == 0) losFails = self.hasLineOfSight(locked) ? 0 : losFails + 1;
-                    double r = AimConfig.range + 1.0;                  // margin: no flapping at the range edge
-                    if (lockDistSq > r * r || losFails >= 4 || isFriend(locked)) {
-                        clearLock();                                   // unlock, stay on
-                        locked = null;
-                        resetSmooth();
+                    double r = AimConfig.range, in = Math.max(0.0, r - 1.0);
+                    if (!outOfRange && lockDistSq > r * r) outOfRange = true;
+                    else if (outOfRange && lockDistSq <= in * in) outOfRange = false;
+                    canAim = !outOfRange && losFails < 2 && inView(self, locked) && mc.mouseHandler.isMouseGrabbed();
+                } else if (lockId == null && tick % 2 == 0) {
+                    locked = acquire(mc, self);
+                    if (locked != null) {
+                        lock(self, locked);
+                        canAim = mc.mouseHandler.isMouseGrabbed();
                     }
                 }
-                if (locked == null && tick % 2 == 0) {
-                    locked = acquire(mc, self);
-                    if (locked != null) lock(self, locked);
-                }
-                canAim = locked != null && mc.mouseHandler.isMouseGrabbed();
                 if (canAim) track(self, locked);
             }
             aimTarget = canAim ? locked : null;                        // the frame hook turns the view
+            aimingNow = canAim;
             if (!canAim) resetSmooth();                                // paused or no target: restart cleanly
-            hud(mc, locked);
+            hud(mc);
         } catch (Throwable t) {
             System.err.println("[aimassist] error: " + t);
             t.printStackTrace();
@@ -165,6 +201,7 @@ public class AimAssistClient implements ClientModInitializer {
         if (lockId == null) return null;
         AbstractClientPlayer c = lockedRef;
         if (c == null || c.isRemoved() || !c.getUUID().equals(lockId)) {
+            if (c == null && tick % 5 != 0) return null;               // out of view: look again every 5th tick
             c = find(mc, lockId);
             lockedRef = c;
         }
@@ -178,16 +215,36 @@ public class AimAssistClient implements ClientModInitializer {
         return null;
     }
 
+    /** True while an ender pearl owned by this player is in flight. */
+    private static boolean pearlFrom(Minecraft mc, Entity owner) {
+        for (Entity e : mc.level.entitiesForRendering()) {
+            if (e.getType() == EntityType.ENDER_PEARL && e instanceof Projectile p && p.getOwner() == owner) return true;
+        }
+        return false;
+    }
+
     private static boolean isFriend(Player p) {
         return AimConfig.friendsSkip && !AimConfig.friends.isEmpty()
                 && AimConfig.isFriend(p.getName().getString());
     }
 
-    /** The player closest to the crosshair, inside the lock angle, in range and in line of sight. */
+    /** Aim View "Front only": the target must be in front of you (about on screen). */
+    private static boolean inView(Player self, Player t) {
+        if (AimConfig.allAround) return true;
+        Vec3 to = t.getBoundingBox().getCenter().subtract(self.getEyePosition());
+        double len = to.length();
+        if (len < 1.0E-6) return true;
+        return to.dot(self.getLookAngle()) / len > FRONT_COS;
+    }
+
+    /**
+     * The player closest to the crosshair, in range and in line of sight.
+     * Front only: inside the lock angle. All around: any direction, including behind you.
+     */
     private static AbstractClientPlayer acquire(Minecraft mc, Player self) {
         Vec3 eye = self.getEyePosition();
         Vec3 look = self.getLookAngle();
-        double bestDot = Math.cos(Math.toRadians(AimConfig.lockAngle));
+        double bestDot = AimConfig.allAround ? -1.1 : Math.cos(Math.toRadians(AimConfig.lockAngle));
         double r2 = (double) AimConfig.range * AimConfig.range;
         AbstractClientPlayer best = null;
         for (AbstractClientPlayer p : mc.level.players()) {
@@ -249,7 +306,7 @@ public class AimAssistClient implements ClientModInitializer {
         double b = 2.0 * (2.0 - a) - 4.0 * Math.sqrt(1.0 - a);
         px += vx; py += vy; pz += vz;                                  // predict
         double rx = mx - px, ry = my - py, rz = mz - pz;
-        if (rx * rx + ry * ry + rz * rz > 16.0) {                      // teleported: start over
+        if (rx * rx + ry * ry + rz * rz > 16.0) {                      // jumped: start over
             px = mx; py = my; pz = mz;
             opx = mx; opy = my; opz = mz;
             vx = 0; vy = 0; vz = 0;
@@ -393,17 +450,17 @@ public class AimAssistClient implements ClientModInitializer {
     }
 
     /** Rebuilt every 5th tick, only sent when it changed (or every 2 s to keep it on screen). */
-    private static void hud(Minecraft mc, AbstractClientPlayer locked) {
+    private static void hud(Minecraft mc) {
         if (!AimConfig.displayText || tick % 5 != 0) return;
         StringBuilder sb = new StringBuilder();
         if (AimConfig.showAssist) sb.append("Aim Assist: ").append(paused ? "PAUSED" : "ON");
         if (AimConfig.showLock) {
             sep(sb);
-            sb.append("Lock: ").append(locked == null ? "NONE" : paused ? "HELD" : "LOCKED");
+            sb.append("Lock: ").append(lockId == null ? "NONE" : aimingNow ? "LOCKED" : "HELD");
         }
         if (AimConfig.showTarget) {
             sep(sb);
-            sb.append("Target: ").append(locked == null ? "none" : locked.getName().getString());
+            sb.append("Target: ").append(lockId == null ? "none" : lockName);
         }
         if (sb.length() == 0) return;
         String text = sb.toString();
