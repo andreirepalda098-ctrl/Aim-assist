@@ -79,6 +79,7 @@ public class AimAssistClient implements ClientModInitializer {
             enabled = true;
             paused = false;
             aimingNow = false;
+            Placer.reset(mc);
             resetSmooth();
             hudText = "";
             AbstractClientPlayer t = acquire(mc, mc.player);
@@ -91,6 +92,7 @@ public class AimAssistClient implements ClientModInitializer {
 
     /** Turning it off always clears the lock. */
     private static void disable(Minecraft mc, String text) {
+        Placer.reset(mc);
         enabled = false;
         paused = false;
         aimingNow = false;
@@ -125,6 +127,7 @@ public class AimAssistClient implements ClientModInitializer {
             while (openKey.consumeClick()) mc.setScreenAndShow(new AimScreen());
             tick++;
             if (mc.player == null || mc.level == null) {
+                Placer.reset(mc);
                 enabled = false;
                 paused = false;
                 aimingNow = false;
@@ -165,6 +168,9 @@ public class AimAssistClient implements ClientModInitializer {
                 }
                 lockDistSq = self.distanceToSqr(locked);
             }
+
+            // Web Placer and Drainer: only on the locked player, only while Aim Assist is on
+            Placer.tick(mc, self, locked, tick);
 
             paused = AimConfig.weaponOnly && !holdingWeapon(self);
             boolean canAim = false;
@@ -269,13 +275,13 @@ public class AimAssistClient implements ClientModInitializer {
 
     // ---------- aiming ----------
 
-    private static void resetSmooth() {
+    static void resetSmooth() {
         lastAimId = null;
         velYaw = 0f;
         velPitch = 0f;
     }
 
-    private static float smoothK() {
+    static float smoothK() {
         return Math.max(0.05f, Math.min(1f, (105 - AimConfig.smoothness) / 100f));
     }
 
@@ -321,8 +327,19 @@ public class AimAssistClient implements ClientModInitializer {
         long now = System.nanoTime();
         float dt = lastFrameNs == 0L ? 0f : (now - lastFrameNs) / 1.0E9f;
         lastFrameNs = now;
-        AbstractClientPlayer t = aimTarget;
         Minecraft mc = Minecraft.getInstance();
+        // a Web Placer / Drainer task owns the view until it is done, then the aim takes over again
+        if (Placer.busy()) {
+            velYaw = 0f;
+            velPitch = 0f;
+            try {
+                Placer.frame(mc, delta.getGameTimeDeltaPartialTick(false), Math.min(dt, 0.1f));
+            } catch (Throwable e) {
+                System.err.println("[aimassist] placer frame error: " + e);
+            }
+            return;
+        }
+        AbstractClientPlayer t = aimTarget;
         if (t == null || !enabled || mc.player == null || mc.level == null || mc.screen != null
                 || !mc.mouseHandler.isMouseGrabbed() || t.isRemoved() || dt <= 0f) {
             velYaw = 0f;
@@ -434,7 +451,7 @@ public class AimAssistClient implements ClientModInitializer {
         }
     }
 
-    private static float wrap(float deg) {
+    static float wrap(float deg) {
         deg %= 360f;
         if (deg >= 180f) deg -= 360f;
         if (deg < -180f) deg += 360f;
