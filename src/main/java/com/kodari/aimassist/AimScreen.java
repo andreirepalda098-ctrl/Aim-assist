@@ -178,7 +178,7 @@ public class AimScreen extends Screen {
         if (capturing) {
             if (event.key() != InputConstants.KEY_ESCAPE) {
                 try {
-                    AimAssistClient.toggleKey.setKey(InputConstants.Type.KEYSYM.getOrCreate(event.key()));
+                    AimAssistClient.toggleKey.setKey(InputConstants.Type.KEYBOARD.getOrCreate(event.key()));
                     KeyMapping.resetMapping();
                     this.minecraft.options.save();
                 } catch (Throwable t) {

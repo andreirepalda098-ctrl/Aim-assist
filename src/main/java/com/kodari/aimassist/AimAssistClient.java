@@ -15,7 +15,7 @@ import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.item.ItemStack;
@@ -218,7 +218,7 @@ public class AimAssistClient implements ClientModInitializer {
     /** True while an ender pearl owned by this player is in flight. */
     private static boolean pearlFrom(Minecraft mc, Entity owner) {
         for (Entity e : mc.level.entitiesForRendering()) {
-            if (e.getType() == EntityType.ENDER_PEARL && e instanceof Projectile p && p.getOwner() == owner) return true;
+            if (e.getType() == EntityTypes.ENDER_PEARL && e instanceof Projectile p && p.getOwner() == owner) return true;
         }
         return false;
     }
@@ -323,7 +323,7 @@ public class AimAssistClient implements ClientModInitializer {
         lastFrameNs = now;
         AbstractClientPlayer t = aimTarget;
         Minecraft mc = Minecraft.getInstance();
-        if (t == null || !enabled || mc.player == null || mc.level == null || mc.screen != null
+        if (t == null || !enabled || mc.player == null || mc.level == null || mc.gui.screen() != null
                 || !mc.mouseHandler.isMouseGrabbed() || t.isRemoved() || dt <= 0f) {
             velYaw = 0f;
             velPitch = 0f;
