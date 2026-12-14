@@ -4,13 +4,13 @@ import com.mojang.blaze3d.platform.InputConstants;
 import java.util.UUID;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
@@ -61,9 +61,9 @@ public class AimAssistClient implements ClientModInitializer {
     public void onInitializeClient() {
         AimConfig.load();
         KeyMapping.Category cat = KeyMapping.Category.register(Identifier.fromNamespaceAndPath("aimassist", "main"));
-        toggleKey = KeyBindingHelper.registerKeyBinding(
+        toggleKey = KeyMappingHelper.registerKeyMapping(
                 new KeyMapping("key.aimassist.toggle", InputConstants.KEY_G, cat));
-        openKey = KeyBindingHelper.registerKeyBinding(
+        openKey = KeyMappingHelper.registerKeyMapping(
                 new KeyMapping("key.aimassist.open", InputConstants.KEY_RSHIFT, cat));
         ClientTickEvents.END_CLIENT_TICK.register(AimAssistClient::onTick);
         // runs once per rendered frame: the view is turned every frame, like real mouse movement
@@ -317,7 +317,7 @@ public class AimAssistClient implements ClientModInitializer {
         smoothFrac += (want - smoothFrac) * (0.10 + 0.10 * k);
     }
 
-    private static void onFrame(GuiGraphics g, DeltaTracker delta) {
+    private static void onFrame(GuiGraphicsExtractor g, DeltaTracker delta) {
         long now = System.nanoTime();
         float dt = lastFrameNs == 0L ? 0f : (now - lastFrameNs) / 1.0E9f;
         lastFrameNs = now;
@@ -445,7 +445,7 @@ public class AimAssistClient implements ClientModInitializer {
 
     private static void flash(Minecraft mc, String text) {
         if (AimConfig.displayText && mc.player != null) {
-            mc.player.displayClientMessage(Component.literal(text), true);
+            mc.player.sendOverlayMessage(Component.literal(text));
         }
     }
 
@@ -467,7 +467,7 @@ public class AimAssistClient implements ClientModInitializer {
         if (text.equals(hudText) && tick - hudSent < 40) return;
         hudText = text;
         hudSent = tick;
-        mc.player.displayClientMessage(Component.literal(text), true);
+        mc.player.sendOverlayMessage(Component.literal(text));
     }
 
     private static void sep(StringBuilder sb) {
