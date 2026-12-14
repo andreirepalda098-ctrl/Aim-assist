@@ -20,6 +20,7 @@ import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Properties;
 
 public class AimAssistClient implements ClientModInitializer {
@@ -127,7 +128,10 @@ public class AimAssistClient implements ClientModInitializer {
     }
 
     // ---------- mod ----------
-    private static KeyMapping toggleKey, playersOnlyKey, menuKey;
+    private static KeyMapping toggleKey, playersOnlyKey, menuKey, lockKey;
+
+    // lock mode: while set, aim stays on this target only
+    private static LivingEntity locked = null;
 
     // smoothing state: where on the body we are aiming (0 = feet, 1 = top of head)
     private static LivingEntity lastTarget = null;
@@ -148,12 +152,17 @@ public class AimAssistClient implements ClientModInitializer {
         menuKey = KeyMappingHelper.registerKeyMapping(
                 new KeyMapping("key.aimassist.menu", 72, category));
 
+        // 66 = B
+        lockKey = KeyMappingHelper.registerKeyMapping(
+                new KeyMapping("key.aimassist.lock", 66, category));
+
         ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
     }
 
     private void onTick(Minecraft mc) {
         while (toggleKey.consumeClick()) {
             enabled = !enabled;
+            if (!enabled) locked = null;
             msg(mc, "Aim Assist: " + (enabled ? "ON" : "OFF"));
         }
         while (playersOnlyKey.consumeClick()) {
@@ -165,19 +174,34 @@ public class AimAssistClient implements ClientModInitializer {
             mc.setScreenAndShow(new AimScreen());
         }
 
-        if (!enabled || mc.player == null || mc.level == null
-                || !mc.mouseHandler.isMouseGrabbed()) return;
+        boolean lockPressed = false;
+        while (lockKey.consumeClick()) lockPressed = !lockPressed;
+
+        if (mc.player == null || mc.level == null) {
+            locked = null;
+            lastTarget = null;
+            return;
+        }
 
         Player self = mc.player;
-        Vec3 eye = self.getEyePosition();
-        AABB box = self.getBoundingBox().inflate(RANGE);
+        if (lockPressed) {
+            if (locked != null) {
+                locked = null;
+                msg(mc, "Lock released");
+            } else {
+                locked = pickNearCrosshair(mc, self);
+                msg(mc, locked == null ? "No target to lock" : "Locked: " + locked.getName().getString());
+            }
+        }
+        if (locked != null && !valid(locked, self, mc)) {
+            locked = null;
+            msg(mc, "Lock lost");
+        }
 
-        LivingEntity target = mc.level.getEntitiesOfClass(LivingEntity.class, box, e ->
-                        e != self && e.isAlive() && !e.isSpectator()
-                                && (!playersOnly || e instanceof Player)
-                                && self.distanceTo(e) <= RANGE
-                                && self.hasLineOfSight(e))
-                .stream()
+        if ((!enabled && locked == null) || !mc.mouseHandler.isMouseGrabbed()) return;
+
+        Vec3 eye = self.getEyePosition();
+        LivingEntity target = locked != null ? locked : candidates(mc, self).stream()
                 .min(Comparator.comparingDouble(self::distanceToSqr))
                 .orElse(null);
 
@@ -213,6 +237,26 @@ public class AimAssistClient implements ClientModInitializer {
 
         self.setYRot(self.getYRot() + clamp(dYaw, maxStep));
         self.setXRot(Math.max(-90f, Math.min(90f, self.getXRot() + clamp(dPitch, maxStep))));
+    }
+
+    private static boolean valid(LivingEntity e, Player self, Minecraft mc) {
+        return e != self && e.level() == mc.level && !e.isRemoved() && e.isAlive() && !e.isSpectator()
+                && self.distanceTo(e) <= RANGE && self.hasLineOfSight(e);
+    }
+
+    private static List<LivingEntity> candidates(Minecraft mc, Player self) {
+        AABB box = self.getBoundingBox().inflate(RANGE);
+        return mc.level.getEntitiesOfClass(LivingEntity.class, box,
+                e -> valid(e, self, mc) && (!playersOnly || e instanceof Player));
+    }
+
+    /** The target closest to where you are looking. */
+    private static LivingEntity pickNearCrosshair(Minecraft mc, Player self) {
+        Vec3 eye = self.getEyePosition();
+        Vec3 look = self.getLookAngle();
+        return candidates(mc, self).stream()
+                .max(Comparator.comparingDouble(e -> e.getBoundingBox().getCenter().subtract(eye).normalize().dot(look)))
+                .orElse(null);
     }
 
     /** Fraction of the target's height (0 = feet, 1 = top) we want to aim at. */
