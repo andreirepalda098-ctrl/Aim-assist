@@ -10,12 +10,13 @@ import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.item.ItemStack;
@@ -160,7 +161,7 @@ public class AimAssistClient implements ClientModInitializer {
 
             // pauses keep the lock: weapon filter, any open screen (inventory, chest, menus), target pearl in flight
             boolean weaponPause = AimConfig.weaponOnly && !holdingWeapon(self);
-            paused = weaponPause || mc.screen != null || pearlNow;
+            paused = weaponPause || mc.gui.screen() != null || pearlNow;
             boolean canAim = false;
             if (!paused) {
                 if (locked != null) {
@@ -212,7 +213,7 @@ public class AimAssistClient implements ClientModInitializer {
     /** True while an ender pearl owned by this player is in flight. */
     private static boolean pearlFrom(Minecraft mc, Entity owner) {
         for (Entity e : mc.level.entitiesForRendering()) {
-            if (e.getType() == EntityType.ENDER_PEARL && e instanceof Projectile p && p.getOwner() == owner) return true;
+            if (e.getType() == EntityTypes.ENDER_PEARL && e instanceof Projectile p && p.getOwner() == owner) return true;
         }
         return false;
     }
@@ -311,13 +312,13 @@ public class AimAssistClient implements ClientModInitializer {
         smoothFrac += (want - smoothFrac) * (0.10 + 0.10 * k);
     }
 
-    private static void onFrame(GuiGraphics g, DeltaTracker delta) {
+    private static void onFrame(GuiGraphicsExtractor g, DeltaTracker delta) {
         long now = System.nanoTime();
         float dt = lastFrameNs == 0L ? 0f : (now - lastFrameNs) / 1.0E9f;
         lastFrameNs = now;
         AbstractClientPlayer t = aimTarget;
         Minecraft mc = Minecraft.getInstance();
-        if (t == null || !enabled || mc.player == null || mc.level == null || mc.screen != null
+        if (t == null || !enabled || mc.player == null || mc.level == null || mc.gui.screen() != null
                 || !mc.mouseHandler.isMouseGrabbed() || t.isRemoved() || dt <= 0f) {
             velYaw = 0f;
             velPitch = 0f;
@@ -439,7 +440,7 @@ public class AimAssistClient implements ClientModInitializer {
 
     private static void flash(Minecraft mc, String text) {
         if (AimConfig.displayText && mc.player != null) {
-            mc.player.displayClientMessage(Component.literal(text), true);
+            mc.player.sendOverlayMessage(Component.literal(text));
         }
     }
 
@@ -461,7 +462,7 @@ public class AimAssistClient implements ClientModInitializer {
         if (text.equals(hudText) && tick - hudSent < 40) return;
         hudText = text;
         hudSent = tick;
-        mc.player.displayClientMessage(Component.literal(text), true);
+        mc.player.sendOverlayMessage(Component.literal(text));
     }
 
     private static void sep(StringBuilder sb) {
