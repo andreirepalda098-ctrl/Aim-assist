@@ -24,6 +24,7 @@ import net.minecraft.world.phys.Vec3;
 /**
  * Aim Assist: toggle locks the player nearest the crosshair.
  * The lock only ends when the target dies or Aim Assist is turned off.
+ * Aiming pauses (the lock is kept) while a screen is open and while the target's ender pearl is in flight.
  */
 public class AimAssistClient implements ClientModInitializer {
     static KeyMapping toggleKey, openKey;
@@ -32,7 +33,8 @@ public class AimAssistClient implements ClientModInitializer {
     private static final double FRONT_COS = Math.cos(Math.toRadians(75.0));
 
     private static boolean enabled;
-    private static boolean paused;                 // holding a non-weapon while the Weapon Filter is on
+    private static boolean paused;                 // weapon filter, an open screen or a pearl in flight
+    private static boolean pearlNow;               // the locked player has an ender pearl in flight
     private static boolean aimingNow;              // the view is being turned this tick
     private static UUID lockId;                    // locked player, kept for the whole lock
     private static String lockName = "";
@@ -40,8 +42,6 @@ public class AimAssistClient implements ClientModInitializer {
     private static double lockDistSq;              // last known distance to the locked player
     private static boolean outOfRange;             // range check with hysteresis
     private static int losFails;                   // consecutive failed line-of-sight checks
-    private static boolean lockSeen;               // lastL* hold a valid previous position
-    private static double lastLx, lastLy, lastLz;  // locked player's position one tick ago
     private static int tick;
 
     // aim state
@@ -107,16 +107,16 @@ public class AimAssistClient implements ClientModInitializer {
         lockedRef = t;
         lockDistSq = self.distanceToSqr(t);
         outOfRange = false;
+        pearlNow = false;
         losFails = 0;
-        lockSeen = false;
     }
 
     private static void clearLock() {
         lockId = null;
         lockedRef = null;
         outOfRange = false;
+        pearlNow = false;
         losFails = 0;
-        lockSeen = false;
     }
 
     private static void onTick(Minecraft mc) {
@@ -138,7 +138,6 @@ public class AimAssistClient implements ClientModInitializer {
 
             AbstractClientPlayer locked = resolveLocked(mc);
             if (lockId != null && locked == null) {
-                lockSeen = false;
                 // Servers often just remove a dead player. Gone while it was close = it died: turn off.
                 // Gone while far away: keep the lock and wait for the player to come back into view.
                 double r = AimConfig.range + 2.0;
@@ -149,24 +148,19 @@ public class AimAssistClient implements ClientModInitializer {
                     disable(mc, "OFF (target died)");
                     return;
                 }
-                // an ender pearl thrown by the locked player, or a long jump in one tick (teleport): turn off
-                double jump = 0.0;
-                if (lockSeen) {
-                    double dx = locked.getX() - lastLx, dy = locked.getY() - lastLy, dz = locked.getZ() - lastLz;
-                    jump = dx * dx + dy * dy + dz * dz;
-                }
-                lastLx = locked.getX();
-                lastLy = locked.getY();
-                lastLz = locked.getZ();
-                lockSeen = true;
-                if (jump > 144.0 || (tick % 2 == 0 && pearlFrom(mc, locked))) {
-                    disable(mc, "OFF (target pearl)");
-                    return;
+                // Ender pearl in flight from the locked player: aiming pauses until it has landed.
+                // Afterwards the aim starts fresh (smoothly) at the spot the target teleported to.
+                if (tick % 2 == 0) {
+                    boolean p = pearlFrom(mc, locked);
+                    if (pearlNow && !p) resetSmooth();
+                    pearlNow = p;
                 }
                 lockDistSq = self.distanceToSqr(locked);
             }
 
-            paused = AimConfig.weaponOnly && !holdingWeapon(self);
+            // pauses keep the lock: weapon filter, any open screen (inventory, chest, menus), target pearl in flight
+            boolean weaponPause = AimConfig.weaponOnly && !holdingWeapon(self);
+            paused = weaponPause || mc.screen != null || pearlNow;
             boolean canAim = false;
             if (!paused) {
                 if (locked != null) {
