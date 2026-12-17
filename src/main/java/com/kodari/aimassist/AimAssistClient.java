@@ -4,7 +4,7 @@ import com.mojang.blaze3d.platform.InputConstants;
 import java.util.UUID;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.minecraft.client.DeltaTracker;
@@ -61,9 +61,9 @@ public class AimAssistClient implements ClientModInitializer {
     public void onInitializeClient() {
         AimConfig.load();
         KeyMapping.Category cat = KeyMapping.Category.register(Identifier.fromNamespaceAndPath("aimassist", "main"));
-        toggleKey = KeyBindingHelper.registerKeyBinding(
+        toggleKey = KeyMappingHelper.registerKeyMapping(
                 new KeyMapping("key.aimassist.toggle", InputConstants.KEY_G, cat));
-        openKey = KeyBindingHelper.registerKeyBinding(
+        openKey = KeyMappingHelper.registerKeyMapping(
                 new KeyMapping("key.aimassist.open", InputConstants.KEY_RSHIFT, cat));
         ClientTickEvents.END_CLIENT_TICK.register(AimAssistClient::onTick);
         // runs once per rendered frame: the view is turned every frame, like real mouse movement

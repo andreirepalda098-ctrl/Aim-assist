@@ -1,15 +1,13 @@
 # PROJECT_STATUS
 
-**Stage:** 8 done, pause features added (branch `aim-assist-v1`, Minecraft 1.21.11)
+**Stage:** 26.3 port (branch `aim-assist-26.3`, Minecraft 26.3)
 
-**Completed:** all 20 features, dark GUI, per-frame aiming, lock ends only on target death / Aim Assist off, aim pauses (lock kept) out of range / hidden / out of view / any open screen / target ender pearl in flight, Aim View switch
+**Same features as `aim-assist-v1` (1.21.11):** all 20 features, dark GUI, per-frame aiming, lock ends only on target death / Aim Assist off, pauses (lock kept) out of range / hidden / out of view / any open screen / target ender pearl in flight, Aim View switch
 
-**Pauses:** any open screen (inventory, chest, menus) pauses, resumes when closed. A pearl thrown by the locked player pauses until the pearl has landed, then the same target is aimed at again (also after a far teleport)
+**Differences from 1.21.11:** Java 25, Loom 1.17 `net.fabricmc.fabric-loom` (no remap), Fabric API 0.168.0+26.3, `KeyMappingHelper` instead of `KeyBindingHelper`
 
-**Architecture:** `AimAssistClient` (tick: lock/target/pauses/HUD; frame hook: aiming), `AimConfig` (settings file), `AimScreen` (GUI)
-
-**Known bugs:** needs in-game and server test; aiming pauses with F1 (HUD hook)
+**Known bugs:** port is built from the 1.21.11 code; renamed 26.3 classes are fixed from compiler errors, see CI
 
 **Build:** see latest CI run on the branch
 
-**Next:** user tests the JAR; port to 26.3 on branch `aim-assist-26.3`
+**Next:** user tests the 26.3 JAR

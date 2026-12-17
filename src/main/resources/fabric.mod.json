@@ -3,7 +3,7 @@
   "id": "aimassist",
   "version": "${version}",
   "name": "Aim Assist",
-  "description": "Aim Assist with target lock, friends skip and weapon filter. Client-side only.",
+  "description": "Aim Assist with target lock, friends skip and weapon filter. Client-side only. Minecraft 26.3.",
   "authors": ["andreirepalda098-ctrl"],
   "license": "MIT",
   "environment": "client",
@@ -11,9 +11,9 @@
     "client": ["com.kodari.aimassist.AimAssistClient"]
   },
   "depends": {
-    "fabricloader": ">=0.18.1",
-    "minecraft": "1.21.11",
-    "java": ">=21",
+    "fabricloader": ">=0.19.5",
+    "minecraft": "26.3",
+    "java": ">=25",
     "fabric-api": "*"
   }
 }
